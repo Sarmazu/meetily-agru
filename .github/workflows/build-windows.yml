@@ -39,7 +39,8 @@ env:
 jobs:
   build-windows:
     name: Build Windows (x64)
-    runs-on: windows-latest
+    # Match the verified Vulkan toolchain. windows-latest now uses VS 2026.
+    runs-on: windows-2022
     permissions:
       contents: write
 
@@ -500,6 +501,24 @@ jobs:
         uses: dtolnay/rust-toolchain@1.99.1
         with:
           targets: x86_64-pc-windows-msvc
+
+      - name: Initialize Visual Studio 2022 x64 build environment
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio/Installer/vswhere.exe"
+          $vs = & $vswhere -latest -version '[17.0,18.0)' -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'Visual Studio 2022 x64 C++ tools are unavailable' }
+          $devcmd = Join-Path $vs "Common7/Tools/VsDevCmd.bat"
+          $vars = & cmd.exe /s /c "`"`"$devcmd`" -no_logo -arch=x64 -host_arch=x64 && set`""
+          if ($LASTEXITCODE -ne 0) { throw 'VsDevCmd.bat failed' }
+          foreach ($line in $vars) {
+            if ($line -match '^(Path|INCLUDE|LIB|LIBPATH|VCINSTALLDIR|VCToolsInstallDir|WindowsSdkDir|WindowsSDKVersion|VisualStudioVersion|VSINSTALLDIR|VSCMD_ARG_TGT_ARCH|VSCMD_ARG_HOST_ARCH)=(.*)$') {
+              "${matches[1]}=${matches[2]}" >> $env:GITHUB_ENV
+              [Environment]::SetEnvironmentVariable($matches[1], $matches[2], 'Process')
+            }
+          }
+          $compiler = Get-Command cl.exe -ErrorAction Stop
+          Write-Host "MSVC x64 compiler: $($compiler.Source)"
 
       - name: Configure portable Windows native build
         id: windows-portability
