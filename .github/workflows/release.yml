@@ -17,7 +17,9 @@ concurrency:
 
 jobs:
   validate-version:
-    if: github.ref == 'refs/heads/main' && github.repository == 'Sarmazu/meetily-agru'
+    if: >-
+      github.repository == 'Sarmazu/meetily-agru' &&
+      (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/devtest')
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -76,7 +78,7 @@ jobs:
       package-updater: true
     secrets: inherit
 
-  draft:
+  package-release:
     needs: [validate-version, build]
     runs-on: ubuntu-24.04
     permissions:
@@ -129,7 +131,21 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: python3 .github/sign-agru-update.py "$RUNNER_TEMP/agru-signer/node_modules/.bin/tauri"
+      - name: Compute release checksums
+        working-directory: release-assets
+        run: sha256sum -- * > ../SHA256SUMS.txt
+      - name: Upload release verification artifacts
+        if: github.ref == 'refs/heads/devtest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: meetily-agru-release-verification-${{ env.VERSION }}
+          path: |
+            release-assets/*
+            SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 7
       - name: Create draft release
+        if: github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -139,8 +155,6 @@ jobs:
             echo "::error::A release for $TAG already exists."
             exit 1
           fi
-
-          (cd release-assets && sha256sum -- * > ../SHA256SUMS.txt)
 
           cat > release-notes.md <<EOF
           Meetily-agru $VERSION
