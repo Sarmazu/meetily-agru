@@ -721,6 +721,17 @@ jobs:
           key: ${{ runner.os }}-onnxruntime-x86_64-pc-windows-msvc-${{ hashFiles('frontend/src-tauri/build/onnxruntime.rs') }}
 
 
+      - name: Shorten native build paths
+        shell: pwsh
+        run: |
+          # The nested Vulkan shader project adds several levels under Cargo's target directory.
+          # Map the existing directory so artifact and cache paths still point to the same files.
+          $targetDirectory = Join-Path $env:GITHUB_WORKSPACE 'target'
+          New-Item -ItemType Directory -Force -Path $targetDirectory | Out-Null
+          & subst.exe W: $targetDirectory
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to map the Cargo target directory to W:' }
+          'CARGO_TARGET_DIR=W:/' >> $env:GITHUB_ENV
+
       - name: Build Tauri app
         uses: tauri-apps/tauri-action@v0
         env:
@@ -734,6 +745,19 @@ jobs:
         with:
           projectPath: frontend
           args: --target x86_64-pc-windows-msvc --features vulkan ${{ steps.build-profile.outputs.args }} ${{ steps.windows-portability.outputs.args }}
+
+      - name: Report nested shader compiler errors
+        if: failure()
+        shell: pwsh
+        run: |
+          if (!(Test-Path 'W:/')) { return }
+          Get-ChildItem 'W:/' -Recurse -Filter 'CMakeConfigureLog.yaml' |
+            Where-Object FullName -Like '*vulkan-shaders-gen-build*' |
+            ForEach-Object {
+              Write-Host $_.FullName
+              Select-String -LiteralPath $_.FullName -Pattern 'error|too long|cannot|failed|not recognized' -Context 0,2 |
+                Select-Object -Last 30
+            }
 
       - name: Verify build artifacts
         shell: bash
