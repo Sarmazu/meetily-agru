@@ -513,7 +513,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'VsDevCmd.bat failed' }
           foreach ($line in $vars) {
             if ($line -match '^(Path|INCLUDE|LIB|LIBPATH|VCINSTALLDIR|VCToolsInstallDir|WindowsSdkDir|WindowsSDKVersion|VisualStudioVersion|VSINSTALLDIR|VSCMD_ARG_TGT_ARCH|VSCMD_ARG_HOST_ARCH)=(.*)$') {
-              "${matches[1]}=${matches[2]}" >> $env:GITHUB_ENV
+              ("{0}={1}" -f $matches[1], $matches[2]) >> $env:GITHUB_ENV
               [Environment]::SetEnvironmentVariable($matches[1], $matches[2], 'Process')
             }
           }
