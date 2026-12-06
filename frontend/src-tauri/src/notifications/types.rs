@@ -135,15 +135,15 @@ impl Notification {
             None => "Recording has started. Please inform others in the meeting that you are recording.".to_string(),
         };
 
-        Notification::new("Meetily", body, NotificationType::RecordingStarted)
+        Notification::new("Meetily-agru", body, NotificationType::RecordingStarted)
             .with_priority(NotificationPriority::High)
             .with_timeout(NotificationTimeout::Seconds(5))
     }
 
     pub fn recording_stopped() -> Self {
         Notification::new(
-            "Meetily",
-            "Recording has been stopped and saved",
+            "Meetily-agru",
+            "Recording has stopped. Saving is in progress.",
             NotificationType::RecordingStopped
         )
         .with_priority(NotificationPriority::Normal)
@@ -152,7 +152,7 @@ impl Notification {
 
     pub fn recording_paused() -> Self {
         Notification::new(
-            "Meetily",
+            "Meetily-agru",
             "Recording has been paused",
             NotificationType::RecordingPaused
         )
@@ -162,7 +162,7 @@ impl Notification {
 
     pub fn recording_resumed() -> Self {
         Notification::new(
-            "Meetily",
+            "Meetily-agru",
             "Recording has been resumed",
             NotificationType::RecordingResumed
         )
@@ -176,7 +176,7 @@ impl Notification {
             None => "Transcription has been completed".to_string(),
         };
 
-        Notification::new("Meetily", body, NotificationType::TranscriptionComplete)
+        Notification::new("Meetily-agru", body, NotificationType::TranscriptionComplete)
             .with_priority(NotificationPriority::Normal)
             .with_timeout(NotificationTimeout::Seconds(5))
     }
@@ -187,7 +187,7 @@ impl Notification {
             None => format!("Meeting starts in {} minutes", minutes_until),
         };
 
-        Notification::new("Meetily", body, NotificationType::MeetingReminder(minutes_until))
+        Notification::new("Meetily-agru", body, NotificationType::MeetingReminder(minutes_until))
             .with_priority(NotificationPriority::High)
             .with_timeout(NotificationTimeout::Seconds(10))
     }
@@ -205,7 +205,7 @@ impl Notification {
 
     pub fn test_notification() -> Self {
         Notification::new(
-            "Meetily",
+            "Meetily-agru",
             "This is a test notification to verify the system is working correctly",
             NotificationType::Test
         )
@@ -224,5 +224,44 @@ mod tests {
             NotificationType::SystemError("SYSTEM_ERROR_SECRET".into()).log_label(),
             "system_error"
         );
+    }
+}
+
+/// Submission is not evidence that Windows displayed a banner (DND may hide it).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum NotificationSubmission {
+    Skipped { reason: String },
+    Submitted { visibility: String },
+    Failed { reason: String },
+}
+impl NotificationSubmission {
+    pub fn submitted() -> Self { Self::Submitted { visibility: "unknown".into() } }
+}
+impl Notification {
+    pub fn automatic_started(nonce: &str, tag: &str) -> Self {
+        Self::new("Meetily-agru", "Automatic recording started. Please inform everyone that you are recording.", NotificationType::RecordingStarted)
+            .with_id(tag).add_action(NotificationAction { id: format!("meetily:action:{nonce}"), title: "Continue recording".into(), action_type: NotificationActionType::Button })
+    }
+    pub fn automatic_started_with_discard(nonce: &str, discard: Option<&str>, tag: &str) -> Self {
+        let notification = Self::automatic_started(nonce, tag);
+        match discard {
+            Some(discard) => notification.add_action(NotificationAction { id: format!("meetily:action:{discard}"), title: "Cancel recording".into(), action_type: NotificationActionType::Button }),
+            None => notification,
+        }
+    }
+    /// Available to the later end-policy story. Stop is intentionally absent until
+    /// its native handler is wired; dismissal has no recording side effect.
+    pub fn end_suggestion_actions(keep:&str,stop:&str,tag:&str)->Self {
+        Self::new("Meetily-agru", "Похоже, встреча заканчивается", NotificationType::RecordingStopped).with_id(tag)
+            .add_action(NotificationAction{id:format!("meetily:action:{keep}"),title:"Продолжить запись".into(),action_type:NotificationActionType::Button})
+            .add_action(NotificationAction{id:format!("meetily:action:{stop}"),title:"Завершить и сохранить".into(),action_type:NotificationActionType::Button})
+    }
+    pub fn end_suggestion() -> Self {
+        Self::new("Meetily-agru", "The meeting may have ended. You can stop and save the recording in Meetily.", NotificationType::RecordingStopped)
+    }
+    pub fn meeting_saved(meeting_id: &str) -> Self {
+        Self::new("Meetily-agru", "Recording saved", NotificationType::RecordingStopped)
+            .add_action(NotificationAction { id: format!("meetily:open:{meeting_id}"), title: "Open meeting".into(), action_type: NotificationActionType::Button })
     }
 }

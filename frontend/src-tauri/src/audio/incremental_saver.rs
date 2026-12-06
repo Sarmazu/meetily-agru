@@ -49,6 +49,10 @@ impl IncrementalAudioSaver {
         })
     }
 
+    pub(crate) fn has_audio_data(&self) -> bool {
+        self.checkpoint_count > 0 || self.checkpoint_buffer.iter().any(|chunk| !chunk.data.is_empty())
+    }
+
     /// Add an audio chunk to the buffer
     /// Automatically saves a checkpoint when buffer reaches 30 seconds
     pub fn add_chunk(&mut self, chunk: AudioChunk) -> Result<()> {
@@ -237,10 +241,21 @@ pub struct AudioRecoveryStatus {
 /// Recover audio from checkpoint files
 /// This is called by the transcript recovery system to merge audio chunks after a crash
 #[tauri::command]
-pub async fn recover_audio_from_checkpoints(
+pub async fn recover_audio_from_checkpoints<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     meeting_folder: String,
     _sample_rate: u32
 ) -> Result<AudioRecoveryStatus, String> {
+    use tauri::Manager;
+    // Serializes the existing recovery writer with discard, including FFmpeg.
+    let _cleanup_guard = super::recording_commands::DISCARD_COORDINATOR.lock().await;
+    let state = app.try_state::<crate::state::AppState>().ok_or("database_not_ready")?;
+    let tombstones = crate::database::repositories::recording_discard::RecordingDiscardRepository::tombstones(state.db_manager.pool()).await?;
+    let metadata = PathBuf::from(&meeting_folder).join("metadata.json");
+    if metadata.exists() {
+        let value: serde_json::Value = serde_json::from_slice(&std::fs::read(metadata).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        if value["session_key"].as_str().is_some_and(|key| tombstones.iter().any(|t| t == key)) { return Err("recording_discarded".into()); }
+    }
     info!("Starting audio recovery");
 
     let folder_path = PathBuf::from(&meeting_folder);
@@ -418,6 +433,21 @@ mod tests {
     use tempfile::tempdir;
     use super::super::recording_state::DeviceType;
 
+    #[test]
+    fn audio_presence_distinguishes_empty_buffer_and_existing_checkpoints() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join(".checkpoints")).unwrap();
+        let mut saver = IncrementalAudioSaver::new(root.path().into(), 48000).unwrap();
+        assert!(!saver.has_audio_data());
+        saver.checkpoint_buffer.push(AudioData { data: vec![] });
+        assert!(!saver.has_audio_data());
+        saver.checkpoint_buffer.push(AudioData { data: vec![0.0] });
+        assert!(saver.has_audio_data()); // silence is still captured audio
+        saver.checkpoint_buffer.clear();
+        saver.checkpoint_count = 1;
+        assert!(saver.has_audio_data());
+    }
+
     #[tokio::test]
     async fn test_checkpoint_creation() {
         // Create temp meeting folder
@@ -438,6 +468,8 @@ mod tests {
                 sample_rate: 48000,
                 timestamp: i as f64 * 0.5,  // timestamp in seconds
                 chunk_id: i as u64,
+            source_span: None,
+            live_transcript: None,
                 device_type: DeviceType::Microphone,
             };
             saver.add_chunk(chunk).unwrap();

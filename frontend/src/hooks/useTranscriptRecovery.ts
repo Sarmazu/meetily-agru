@@ -8,6 +8,7 @@
 import { useState, useCallback } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { indexedDBService, MeetingMetadata, StoredTranscript } from '@/services/indexedDBService';
+import { recordingService, type SaveOperation } from '@/services/recordingService';
 import { storageService } from '@/services/storageService';
 import { applyPinnedSummaryLanguageToMeeting } from '@/lib/summary-language-preferences';
 import { toast } from 'sonner';
@@ -41,7 +42,8 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
   const checkForRecoverableTranscripts = useCallback(async () => {
     setIsLoading(true);
     try {
-      const meetings = await indexedDBService.getAllMeetings();
+      const discarded = new Set(await recordingService.discardedSessions());
+      const meetings = (await indexedDBService.getAllMeetings()).filter(m => !discarded.has(m.sessionKey ?? m.meetingId));
 
       // Filter out meetings older than 7 days and newer than 15 seconds
       // The 15 seconds threshold prevents showing meetings from the current session(jus in case)
@@ -116,17 +118,34 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
         throw new Error('Meeting metadata not found');
       }
 
+      if ((await recordingService.discardedSessions()).includes(metadata.sessionKey ?? metadata.meetingId)) {
+        throw new Error('This automatic recording was cancelled and cannot be recovered.');
+      }
+
+      // Native finalization is authoritative; IndexedDB can lag the final tail.
+      // Resolve it before any recovery writes under the session idempotency key.
+      let pendingOperation: SaveOperation | undefined;
+      if (metadata.sessionKey) {
+        const snapshot = await recordingService.snapshot();
+        const pending = snapshot.pending_ack;
+        if (pending?.kind === 'save' && pending.payload.session.session_id === metadata.sessionKey) {
+          pendingOperation = { runtime_id: snapshot.runtime_id, payload: pending.payload };
+        } else if (snapshot.session?.session_id === metadata.sessionKey) {
+          throw new Error('This recording is still active or finalizing. Retry recovery after native finalization.');
+        }
+      }
+
       // 2. Load all transcripts
       const transcripts = await loadMeetingTranscripts(meetingId);
-      if (transcripts.length === 0) {
+      if (transcripts.length === 0 && !pendingOperation) {
         throw new Error('No transcripts found for this meeting');
       }
 
       // 3. Check for folder path
-      let folderPath = metadata.folderPath;
+      let folderPath = pendingOperation ? pendingOperation.payload.folder_path ?? undefined : metadata.folderPath;
 
 
-      if (!folderPath) {
+      if (!folderPath && !pendingOperation) {
         // Try to get from backend (might exist if only app crashed, not system)
         try {
           folderPath = await invoke<string>('get_meeting_folder_path');
@@ -177,12 +196,17 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
 
       // 6. Save to backend database using existing save utilities
       const saveResponse = await storageService.saveMeeting(
-        metadata.title,
-        formattedTranscripts,
-        folderPath ?? null
+        pendingOperation?.payload.meeting_title ?? metadata.title,
+        pendingOperation ? pendingOperation.payload.transcripts : formattedTranscripts,
+        folderPath ?? null,
+        metadata.sessionKey
       );
 
       const savedMeetingId = saveResponse.meeting_id;
+      if (!savedMeetingId) throw new Error('Recovery save returned no meeting ID');
+      if (pendingOperation) {
+        await recordingService.acknowledgeSave(pendingOperation, savedMeetingId);
+      }
 
       try {
         await applyPinnedSummaryLanguageToMeeting(savedMeetingId);

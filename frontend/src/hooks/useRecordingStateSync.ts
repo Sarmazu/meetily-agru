@@ -21,15 +21,24 @@ export function useRecordingStateSync(
   setIsMeetingActive: (value: boolean) => void
 ): UseRecordingStateSyncReturn {
   const [isRecordingDisabled, setIsRecordingDisabled] = useState(false);
+  const [cleanupPending, setCleanupPending] = useState(false);
 
   useEffect(() => {
+    let disposed = false;
+    let running = false;
     console.log('Setting up recording state check effect, current isRecording:', isRecording);
 
     const checkRecordingState = async () => {
+      if (disposed || running) return;
+      running = true;
       try {
         console.log('checkRecordingState called');
         console.log('About to call is_recording command');
-        const isCurrentlyRecording = await recordingService.isRecording();
+        const snapshot = await recordingService.snapshot();
+        const cleanup = snapshot.phase === 'discarding' || snapshot.phase === 'cleanup_pending';
+        const isCurrentlyRecording = cleanup ? false : await recordingService.isRecording();
+        if (disposed) return;
+        setCleanupPending(cleanup);
         console.log('checkRecordingState: backend recording =', isCurrentlyRecording, 'UI recording =', isRecording);
 
         if (isCurrentlyRecording && !isRecording) {
@@ -42,7 +51,7 @@ export function useRecordingStateSync(
         }
       } catch (error) {
         console.error('Failed to check recording state:', error);
-      }
+      } finally { running = false; }
     };
 
     // Test if Tauri is available
@@ -55,17 +64,19 @@ export function useRecordingStateSync(
       const interval = setInterval(checkRecordingState, 1000); // Check every 1 second
 
       return () => {
+        disposed = true;
         console.log('Cleaning up recording state check interval');
         clearInterval(interval);
       };
     } else {
       console.log('Tauri is not available, skipping state check');
     }
+    return () => { disposed = true; };
   }, [isRecording, setIsRecording, setIsMeetingActive]);
 
   return {
     isBackendRecording: isRecording,
-    isRecordingDisabled,
+    isRecordingDisabled: isRecordingDisabled || cleanupPending,
     setIsRecordingDisabled,
   };
 }

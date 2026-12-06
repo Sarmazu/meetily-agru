@@ -21,6 +21,7 @@ pub mod pipeline;
 pub mod stream;
 pub mod recording_manager;
 pub mod recording_commands;
+pub mod recording_session;
 pub mod recording_preferences;
 pub mod recording_saver;
 pub mod incremental_saver;  // NEW: Incremental audio saving with checkpoints
@@ -117,3 +118,9 @@ pub use decoder::{decode_audio_file, DecodedAudio};
 // Export audio constants
 pub use constants::AUDIO_EXTENSIONS;
 
+
+pub mod recording_discard;
+
+pub(crate) mod speech_coverage;
+
+pub(crate) mod farewell;

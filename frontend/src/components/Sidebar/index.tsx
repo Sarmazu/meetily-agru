@@ -1,5 +1,6 @@
 'use client';
 
+import { APP_VERSION } from '@/lib/app-version';
 import React, { useState, useMemo, useEffect, useCallback } from 'react';
 import { ChevronDown, ChevronRight, File, Settings, ChevronLeftCircle, ChevronRightCircle, Calendar, StickyNote, Home, Trash2, Mic, Square, Plus, Search, Pencil, NotebookPen, SearchIcon, X, Upload } from 'lucide-react';
 import { useRouter, usePathname } from 'next/navigation';
@@ -813,7 +814,7 @@ const Sidebar: React.FC = () => {
             </button>
             <FeedbackLink isCollapsed={isCollapsed} />
             <div className="w-full flex items-center justify-center px-3 py-1 text-xs text-gray-400">
-              v0.5.0
+              v{APP_VERSION}
             </div>
           </div>
         )}

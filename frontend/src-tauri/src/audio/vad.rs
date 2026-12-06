@@ -12,6 +12,8 @@ const VAD_SAMPLE_RATE: u32 = 16000;
 #[derive(Debug, Clone)]
 pub struct SpeechSegment {
     pub samples: Vec<f32>,
+    pub start_sample: u64,
+    pub end_sample: u64,
     pub start_timestamp_ms: f64,
     pub end_timestamp_ms: f64,
     pub confidence: f32,
@@ -86,6 +88,13 @@ impl ContinuousVadProcessor {
             large_speech_buffer_warned: false,
         })
     }
+
+    pub(crate) fn reset_observation(&mut self) {
+        self.session.reset();self.buffer.clear();self.speech_segments.clear();self.current_speech.clear();
+        self.in_speech=false;self.processed_samples=0;self.speech_start_sample=0;self.last_logged_state=false;
+    }
+    /// Read the last existing frame inference without changing recurrent state.
+    pub(crate) fn last_frame_probability(&self) -> Option<f32> { self.session.last_frame_probability() }
 
     /// Process incoming audio samples and return any complete speech segments
     /// Handles resampling from input sample rate to 16kHz for VAD processing
@@ -216,6 +225,8 @@ impl ContinuousVadProcessor {
 
             let segment = SpeechSegment {
                 samples,
+                start_sample: self.speech_start_sample as u64,
+                end_sample: real_end_sample as u64,
                 start_timestamp_ms: start_ms,
                 end_timestamp_ms: end_ms,
                 confidence: 0.8, // Estimated confidence for forced end
@@ -283,6 +294,8 @@ impl ContinuousVadProcessor {
 
                     if !speech_samples.is_empty() {
                         let segment = SpeechSegment {
+                            start_sample: (start_timestamp_ms * VAD_SAMPLE_RATE as usize / 1000) as u64,
+                            end_sample: (end_timestamp_ms * VAD_SAMPLE_RATE as usize / 1000) as u64,
                             samples: speech_samples,
                             start_timestamp_ms: start_timestamp_ms as f64,
                             end_timestamp_ms: end_timestamp_ms as f64,

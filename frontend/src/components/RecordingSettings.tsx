@@ -1,3 +1,6 @@
+import { AutoRecordSettings } from "@/components/AutoRecordSettings";
+import { MicrophoneGesture } from '@/components/MicrophoneGesture';
+import { RecordingHotkeys } from '@/components/RecordingHotkeys';
 import React, { useState, useEffect } from 'react';
 import { Switch } from '@/components/ui/switch';
 import { FolderOpen } from 'lucide-react';
@@ -180,6 +183,10 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
           Configure how your audio recordings are saved during meetings.
         </p>
       </div>
+
+      <AutoRecordSettings />
+      <RecordingHotkeys />
+      <MicrophoneGesture />
 
       {/* Auto Save Toggle */}
       <div className="flex items-center justify-between p-4 border rounded-lg">

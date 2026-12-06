@@ -1,4 +1,4 @@
-use crate::notifications::types::{Notification, NotificationPriority, NotificationTimeout};
+use crate::notifications::types::{Notification, NotificationTimeout};
 use anyhow::{Result, anyhow};
 use log::{info as log_info, error as log_error};
 use tauri::{AppHandle, Runtime};
@@ -21,12 +21,12 @@ impl<R: Runtime> SystemNotificationHandler<R> {
     pub async fn show_notification(&self, notification: Notification) -> Result<()> {
         log_info!("Attempting to show notification: {}", notification.title);
 
-        // Check if DND is active and respect user settings
-        if self.is_dnd_active().await && self.should_respect_dnd(&notification) {
-            log_info!("DND is active, skipping notification: {}", notification.title);
-            return Ok(());
+        #[cfg(windows)]
+        {
+            return crate::notifications::windows::show(notification).map_err(|error| anyhow!(error));
         }
-
+        #[cfg(not(windows))]
+        {
         // Use Tauri notification for all platforms
         log_info!("Showing Tauri notification: {}", notification.title);
 
@@ -44,32 +44,30 @@ impl<R: Runtime> SystemNotificationHandler<R> {
                 Err(anyhow!("Failed to show notification: {}", e))
             }
         }
+        }
     }
 
     /// Check if Do Not Disturb is currently active
     /// Note: DND is managed through app settings, not system-level checks
-    pub async fn is_dnd_active(&self) -> bool {
-        // App manages DND through its own notification settings
-        // No need to check system-level DND status
-        false
-    }
+    pub async fn is_dnd_active(&self) -> Option<bool> { None }
 
-    /// Get the actual system DND status
-    /// Note: DND is managed through app settings, not system-level checks
-    pub async fn get_system_dnd_status(&self) -> bool {
-        // App manages DND through its own notification settings
-        // No need to check system-level DND status
-        false
-    }
+    /// Windows does not expose reliable Focus Assist/DND here. Unknown must
+    /// remain unknown; the OS still controls banner suppression.
+    pub async fn get_system_dnd_status(&self) -> Option<bool> { None }
 
     /// Request notification permission from the system
     pub async fn request_permission(&self) -> Result<bool> {
         log_info!("Requesting notification permission");
 
+        #[cfg(windows)]
+        { return crate::notifications::windows::request_permission().map_err(|error| anyhow!(error)); }
+        #[cfg(not(windows))]
+        {
         // On most platforms with Tauri, permissions are handled automatically
         // We don't need to show a test notification during initialization
         log_info!("Notification permission granted (automatic for Tauri apps)");
         Ok(true)
+        }
     }
 
     /// Show a test notification to verify the system is working
@@ -77,14 +75,6 @@ impl<R: Runtime> SystemNotificationHandler<R> {
     async fn show_test_notification(&self) -> Result<()> {
         let test_notification = Notification::test_notification();
         self.show_notification(test_notification).await
-    }
-
-    /// Determine if we should respect DND for this notification
-    fn should_respect_dnd(&self, notification: &Notification) -> bool {
-        match notification.priority {
-            NotificationPriority::Critical => false, // Always show critical notifications
-            _ => true, // Respect DND for all other priorities
-        }
     }
 
     /// Clear all notifications (platform-specific)
@@ -95,7 +85,7 @@ impl<R: Runtime> SystemNotificationHandler<R> {
         // For now, we'll just log that we attempted to clear
         // Future enhancement can add platform-specific clearing
 
-        Ok(())
+        Err(anyhow!("Bulk notification clearing is unsupported; use targeted removal"))
     }
 }
 

@@ -19,7 +19,8 @@ export interface TranscriptionErrorPayload {
   error: string;
   userMessage: string;
   actionable: boolean;
-  phase: 'startup' | 'active';
+  phase: 'startup' | 'active' | 'shutdown';
+  provider?: string;
 }
 
 export interface ModelDownloadCompletePayload {

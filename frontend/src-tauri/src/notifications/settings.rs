@@ -224,7 +224,10 @@ impl<R: Runtime> ConsentManager<R> {
         }
 
         log_info!("First launch detected, initializing notification settings");
-        let default_settings = NotificationSettings::default();
+        let mut default_settings = NotificationSettings::default();
+        // Preserve the existing first-launch notification behavior. Do not
+        // overwrite an explicitly saved refusal on subsequent launches.
+        default_settings.consent_given = true;
         self.save_settings(&default_settings).await?;
 
         Ok(default_settings)
@@ -232,7 +235,7 @@ impl<R: Runtime> ConsentManager<R> {
 
     /// Get settings with migration if needed
     pub async fn get_settings_with_migration(&self) -> Result<NotificationSettings> {
-        let settings = self.load_settings().await.unwrap_or_default();
+        let settings = self.initialize_on_first_launch().await?;
 
         // Perform any necessary migrations here
         // For example, if we add new settings in the future
@@ -273,5 +276,18 @@ pub fn merge_with_defaults(partial: NotificationSettings) -> NotificationSetting
         consent_given: partial.consent_given,
         manual_dnd_mode: partial.manual_dnd_mode,
         notification_preferences: partial.notification_preferences,
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn first_launch_preserves_existing_notification_behavior_without_resetting_refusal() {
+        let app = tauri::test::mock_builder().build(tauri::test::mock_context(tauri::test::noop_assets())).unwrap();
+        let temporary = tempfile::tempdir().unwrap();
+        let manager = ConsentManager { app_handle: app.handle().clone(), settings_path: temporary.path().join("notifications.json") };
+        assert!(manager.get_settings_with_migration().await.unwrap().consent_given);
+        manager.set_consent(false).await.unwrap();
+        assert!(!manager.get_settings_with_migration().await.unwrap().consent_given);
     }
 }

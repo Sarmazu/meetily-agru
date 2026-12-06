@@ -51,9 +51,14 @@ pub mod anthropic;
 pub mod groq;
 pub mod openrouter;
 pub mod parakeet_engine;
+pub mod gigaam_engine;
+mod model_support;
 pub mod state;
 pub mod summary;
 pub mod tray;
+pub mod hotkeys;
+mod autorecord_apps;
+pub mod microphone_gesture;
 pub mod utils;
 pub mod whisper_engine;
 
@@ -562,7 +567,11 @@ pub fn run() {
                 !cwd.is_empty()
             );
 
-            tray::focus_main_window(app);
+            match notifications::activation::receive_arguments(app, &args) {
+                Ok(true) => tray::focus_main_window(app),
+                Ok(false) => {}
+                Err(_) => log::warn!("Invalid forwarded notification activation"),
+            }
         }));
     }
 
@@ -578,6 +587,7 @@ pub fn run() {
             None::<notifications::manager::NotificationManager<tauri::Wry>>,
         )) as NotificationManagerState<tauri::Wry>)
         .manage(audio::init_system_audio_state())
+        .manage(gigaam_engine::commands::GigaAMState::default())
         .manage(summary::summary_engine::ModelManagerState(Arc::new(tokio::sync::Mutex::new(None))))
         .setup(|_app| {
             let verbose = cfg!(debug_assertions)
@@ -596,6 +606,8 @@ pub fn run() {
 
             log::info!("Starting application...");
 
+            hotkeys::setup(_app.handle());
+            microphone_gesture::setup(_app.handle());
             #[cfg(target_os = "windows")]
             match _app.path().resolve(
                 "onnxruntime.dll",
@@ -631,6 +643,14 @@ pub fn run() {
                 log::error!("Failed to create system tray: {}", e);
             }
 
+            if let Err(error) = notifications::activation::receive_arguments(_app.handle(), &std::env::args().collect::<Vec<_>>()) {
+                log::warn!("Invalid startup notification activation: {}", error);
+            }
+            #[cfg(windows)]
+            if let Err(error) = notifications::windows::initialize(_app.handle().clone()) {
+                log::error!("Windows notification activation unavailable: {}", error);
+            }
+
             // Initialize notification system with proper defaults
             log::info!("Initializing notification system...");
             let app_for_notif = _app.handle().clone();
@@ -638,10 +658,8 @@ pub fn run() {
                 let notif_state = app_for_notif.state::<NotificationManagerState<tauri::Wry>>();
                 match notifications::commands::initialize_notification_manager(app_for_notif.clone()).await {
                     Ok(manager) => {
-                        // Set default consent and permissions on first launch
-                        if let Err(e) = manager.set_consent(true).await {
-                            log::error!("Failed to set initial consent: {}", e);
-                        }
+                        // Preserve persisted user consent. Permission is queried from
+                        // the OS; initialization must not silently grant consent.
                         if let Err(e) = manager.request_permission().await {
                             log::error!("Failed to request initial permission: {}", e);
                         }
@@ -704,6 +722,13 @@ pub fn run() {
                 database::setup::initialize_database_on_startup(&_app.handle()).await
             })
             .expect("Failed to initialize database");
+
+            // Replay durable cleanup before ordinary recovery/UI initialization.
+            if _app.handle().try_state::<state::AppState>().is_some() {
+                if let Err(error) = tauri::async_runtime::block_on(audio::recording_commands::autorecord_reconcile_cleanup_v1(_app.handle().clone())) {
+                    log::warn!("Recording cleanup reconciliation unavailable: {}", error);
+                }
+            }
 
             // Initialize bundled templates directory for dynamic template discovery
             log::info!("Initializing bundled templates directory...");
@@ -775,6 +800,9 @@ pub fn run() {
             whisper_engine::commands::whisper_cancel_download,
             whisper_engine::commands::whisper_delete_corrupted_model,
             // Parakeet engine commands
+            gigaam_engine::commands::gigaam_get_available_models,
+            gigaam_engine::commands::gigaam_download_model,
+            gigaam_engine::commands::gigaam_cancel_download,
             parakeet_engine::commands::parakeet_init,
             parakeet_engine::commands::parakeet_get_available_models,
             parakeet_engine::commands::parakeet_load_model,
@@ -813,6 +841,12 @@ pub fn run() {
             audio::recording_commands::resume_recording,
             audio::recording_commands::is_recording_paused,
             audio::recording_commands::get_recording_state,
+            audio::recording_commands::autorecord_snapshot_v1,
+            audio::recording_commands::autorecord_end_action_v1,
+            audio::recording_commands::autorecord_reconcile_cleanup_v1,
+            audio::recording_commands::autorecord_retry_cleanup_v1,
+            audio::recording_commands::autorecord_discarded_sessions_v1,
+            audio::recording_commands::autorecord_ack_v1,
             audio::recording_commands::get_meeting_folder_path,
             // Reload sync commands (retrieve transcript history and meeting name)
             audio::recording_commands::get_transcript_history,
@@ -884,6 +918,12 @@ pub fn run() {
             summary::summary_engine::commands::builtin_ai_get_available_summary_model,
             summary::summary_engine::commands::builtin_ai_get_recommended_model,
             openrouter::get_openrouter_models,
+            microphone_gesture::get_microphone_gesture,
+            microphone_gesture::set_microphone_gesture,
+            hotkeys::get_recording_hotkeys,
+            autorecord_apps::list_autorecord_apps,
+            autorecord_apps::poll_zoom_recording_offer,
+            hotkeys::set_recording_hotkeys,
             audio::recording_preferences::get_recording_preferences,
             audio::recording_preferences::set_recording_preferences,
             audio::recording_preferences::get_default_recordings_folder_path,
@@ -896,6 +936,8 @@ pub fn run() {
             // Language preference commands
             set_language_preference,
             // Notification system commands
+            notifications::activation::pending_notification_navigation,
+            notifications::activation::acknowledge_notification_navigation,
             notifications::commands::get_notification_settings,
             notifications::commands::set_notification_settings,
             notifications::commands::request_notification_permission,
@@ -961,6 +1003,10 @@ pub fn run() {
                     tray::focus_main_window(_app_handle);
                 }
                 tauri::RunEvent::Exit => {
+                    microphone_gesture::shutdown(_app_handle);
+                    hotkeys::shutdown(_app_handle);
+                    #[cfg(windows)]
+                    notifications::windows::shutdown();
                     log::info!("Application exiting, cleaning up resources...");
                     tauri::async_runtime::block_on(async {
                         // Clean up database connection and checkpoint WAL

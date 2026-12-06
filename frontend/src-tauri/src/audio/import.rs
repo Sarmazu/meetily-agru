@@ -3,7 +3,8 @@
 use crate::api::TranscriptSegment;
 use crate::audio::decoder::{decode_audio_file, decode_audio_file_with_progress};
 use crate::audio::vad::get_speech_chunks_with_progress;
-use crate::config::{DEFAULT_WHISPER_MODEL, DEFAULT_PARAKEET_MODEL};
+use crate::config::{DEFAULT_PARAKEET_MODEL, DEFAULT_WHISPER_MODEL};
+use crate::gigaam_engine::provider::GigaamSelection;
 use crate::parakeet_engine::ParakeetEngine;
 use crate::state::AppState;
 use crate::whisper_engine::WhisperEngine;
@@ -27,6 +28,40 @@ static IMPORT_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
 /// Global flag to signal cancellation
 static IMPORT_CANCELLED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+tokio::task_local! {
+    static IMPORT_TEST_CONTEXT: Arc<gigaam_import_tests::WorkerContext>;
+}
+
+#[cfg(test)]
+static IMPORT_TEST_LOCK: once_cell::sync::Lazy<Arc<tokio::sync::Mutex<()>>> =
+    once_cell::sync::Lazy::new(|| Arc::new(tokio::sync::Mutex::new(())));
+
+#[cfg(test)]
+struct ImportTestFlags {
+    _lock: tokio::sync::OwnedMutexGuard<()>,
+    active: bool,
+    cancelled: bool,
+}
+#[cfg(test)]
+impl ImportTestFlags {
+    async fn acquire() -> Self {
+        let lock = IMPORT_TEST_LOCK.clone().lock_owned().await;
+        Self {
+            _lock: lock,
+            active: IMPORT_IN_PROGRESS.swap(false, Ordering::SeqCst),
+            cancelled: IMPORT_CANCELLED.swap(false, Ordering::SeqCst),
+        }
+    }
+}
+#[cfg(test)]
+impl Drop for ImportTestFlags {
+    fn drop(&mut self) {
+        IMPORT_IN_PROGRESS.store(self.active, Ordering::SeqCst);
+        IMPORT_CANCELLED.store(self.cancelled, Ordering::SeqCst);
+    }
+}
 
 /// RAII guard for IMPORT_IN_PROGRESS flag
 /// Ensures flag is cleared even if import panics or returns early
@@ -141,8 +176,7 @@ pub fn validate_audio_file(path: &Path) -> Result<AudioFileInfo> {
     }
 
     // Get file size
-    let metadata = std::fs::metadata(path)
-        .map_err(|e| anyhow!("Cannot read file: {}", e))?;
+    let metadata = std::fs::metadata(path).map_err(|e| anyhow!("Cannot read file: {}", e))?;
     let size_bytes = metadata.len();
 
     // Check file size limit
@@ -164,10 +198,7 @@ pub fn validate_audio_file(path: &Path) -> Result<AudioFileInfo> {
     // Try fast metadata-only validation first
     let duration_seconds = match extract_duration_from_metadata(path) {
         Ok(duration) => {
-            debug!(
-                "Got duration from metadata: {:.2}s (fast path)",
-                duration
-            );
+            debug!("Got duration from metadata: {:.2}s (fast path)", duration);
             duration
         }
         Err(e) => {
@@ -199,8 +230,8 @@ fn extract_duration_from_metadata(path: &Path) -> Result<f64> {
     use symphonia::core::probe::Hint;
 
     // Open the file
-    let file = std::fs::File::open(path)
-        .map_err(|e| anyhow!("Failed to open audio file: {}", e))?;
+    let file =
+        std::fs::File::open(path).map_err(|e| anyhow!("Failed to open audio file: {}", e))?;
 
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
 
@@ -260,6 +291,34 @@ pub async fn start_import<R: Runtime>(
     model: Option<String>,
     provider: Option<String>,
 ) -> Result<ImportResult> {
+    let selection = super::common::capture_gigaam_selection(
+        &app,
+        provider.as_deref(),
+        model.as_deref(),
+        language.as_deref(),
+    )
+    .await?;
+    start_import_captured(
+        app,
+        source_path,
+        title,
+        language,
+        model,
+        provider,
+        selection,
+    )
+    .await
+}
+
+async fn start_import_captured<R: Runtime>(
+    app: AppHandle<R>,
+    source_path: String,
+    title: String,
+    language: Option<String>,
+    model: Option<String>,
+    provider: Option<String>,
+    selection: Option<GigaamSelection>,
+) -> Result<ImportResult> {
     // Acquire guard - ensures flag is cleared even on panic/early return
     let _guard = ImportGuard::acquire().map_err(|e| anyhow!(e))?;
 
@@ -267,6 +326,7 @@ pub async fn start_import<R: Runtime>(
     IMPORT_CANCELLED.store(false, Ordering::SeqCst);
 
     let use_parakeet = provider.as_deref() == Some("parakeet");
+    let use_gigaam = selection.is_some();
     let result = run_import(
         app.clone(),
         source_path,
@@ -274,11 +334,15 @@ pub async fn start_import<R: Runtime>(
         language,
         model,
         provider,
+        selection,
+        None,
     )
     .await;
 
     // Unload the engine after the batch job (success, failure, or cancellation)
-    super::common::unload_engine_after_batch(use_parakeet).await;
+    if !use_gigaam {
+        super::common::unload_engine_after_batch(use_parakeet).await;
+    }
 
     // Guard will automatically clear flag on drop
     // No need for manual: IMPORT_IN_PROGRESS.store(false, Ordering::SeqCst);
@@ -316,6 +380,8 @@ async fn run_import<R: Runtime>(
     language: Option<String>,
     model: Option<String>,
     provider: Option<String>,
+    selection: Option<GigaamSelection>,
+    output_root: Option<PathBuf>,
 ) -> Result<ImportResult> {
     let source = PathBuf::from(&source_path);
 
@@ -340,7 +406,13 @@ async fn run_import<R: Runtime>(
     }
 
     // Create meeting folder
-    let base_folder = get_default_recordings_folder();
+    #[cfg(test)]
+    let output_root = output_root.or_else(|| {
+        IMPORT_TEST_CONTEXT
+            .try_with(|context| context.root.clone())
+            .ok()
+    });
+    let base_folder = output_root.unwrap_or_else(get_default_recordings_folder);
     let meeting_folder = create_meeting_folder(&base_folder, &title, false)?;
 
     // Copy audio file to meeting folder
@@ -348,10 +420,7 @@ async fn run_import<R: Runtime>(
 
     let dest_filename = format!(
         "audio.{}",
-        source
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("mp4")
+        source.extension().and_then(|e| e.to_str()).unwrap_or("mp4")
     );
     let dest_path = meeting_folder.join(&dest_filename);
 
@@ -455,17 +524,24 @@ async fn run_import<R: Runtime>(
     .map_err(|e| anyhow!("VAD processing failed: {}", e))?;
 
     let total_segments = speech_segments.len();
-    info!("VAD detected {} speech segments (redemption_time={}ms)", total_segments, VAD_REDEMPTION_TIME_MS);
+    info!(
+        "VAD detected {} speech segments (redemption_time={}ms)",
+        total_segments, VAD_REDEMPTION_TIME_MS
+    );
 
     // Diagnostic: log segment duration distribution
     if !speech_segments.is_empty() {
-        let durations_ms: Vec<f64> = speech_segments.iter()
+        let durations_ms: Vec<f64> = speech_segments
+            .iter()
             .map(|s| s.end_timestamp_ms - s.start_timestamp_ms)
             .collect();
         let total_speech_ms: f64 = durations_ms.iter().sum();
         let avg_duration = total_speech_ms / durations_ms.len() as f64;
         let min_duration = durations_ms.iter().cloned().fold(f64::INFINITY, f64::min);
-        let max_duration = durations_ms.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let max_duration = durations_ms
+            .iter()
+            .cloned()
+            .fold(f64::NEG_INFINITY, f64::max);
         info!(
             "VAD segment stats: avg={:.0}ms, min={:.0}ms, max={:.0}ms, total_speech={:.1}s/{:.1}s ({:.0}%)",
             avg_duration, min_duration, max_duration,
@@ -475,8 +551,14 @@ async fn run_import<R: Runtime>(
         // Log first 10 segments for detailed inspection
         for (i, seg) in speech_segments.iter().take(10).enumerate() {
             let dur = seg.end_timestamp_ms - seg.start_timestamp_ms;
-            debug!("  Segment {}: {:.0}ms-{:.0}ms ({:.0}ms, {} samples)",
-                i, seg.start_timestamp_ms, seg.end_timestamp_ms, dur, seg.samples.len());
+            debug!(
+                "  Segment {}: {:.0}ms-{:.0}ms ({:.0}ms, {} samples)",
+                i,
+                seg.start_timestamp_ms,
+                seg.end_timestamp_ms,
+                dur,
+                seg.samples.len()
+            );
         }
         if total_segments > 10 {
             debug!("  ... and {} more segments", total_segments - 10);
@@ -493,7 +575,8 @@ async fn run_import<R: Runtime>(
                 warning: "No speech detected in audio file".to_string(),
                 details: Some(
                     "The file was imported successfully, but VAD did not detect any speech. \
-                     The meeting was created but contains no transcripts.".to_string()
+                     The meeting was created but contains no transcripts."
+                        .to_string(),
                 ),
             },
         );
@@ -509,7 +592,32 @@ async fn run_import<R: Runtime>(
     emit_progress(&app, "transcribing", 30, "Loading transcription engine...");
 
     // Initialize the appropriate engine
-    let whisper_engine = if !use_parakeet && total_segments > 0 {
+    let use_gigaam = selection.is_some();
+    let gigaam_provider: Option<
+        Arc<dyn crate::audio::transcription::provider::TranscriptionProvider>,
+    > = if let Some(selection) = selection.filter(|_| total_segments > 0) {
+        #[cfg(test)]
+        let injected = IMPORT_TEST_CONTEXT
+            .try_with(|context| {
+                if let Some(opened) = &context.opened {
+                    let _ = opened.send(selection.clone());
+                }
+                context.provider.lock().unwrap().take()
+            })
+            .ok()
+            .flatten();
+        #[cfg(not(test))]
+        let injected: Option<
+            Arc<dyn crate::audio::transcription::provider::TranscriptionProvider>,
+        > = None;
+        Some(match injected {
+            Some(provider) => provider,
+            None => super::common::open_gigaam_provider(&app, selection).await?,
+        })
+    } else {
+        None
+    };
+    let whisper_engine = if !use_parakeet && !use_gigaam && total_segments > 0 {
         Some(get_or_init_whisper(&app, model.as_deref()).await?)
     } else {
         None
@@ -543,7 +651,10 @@ async fn run_import<R: Runtime>(
     }
 
     let processable_count = processable_segments.len();
-    info!("Processing {} segments (after splitting)", processable_count);
+    info!(
+        "Processing {} segments (after splitting)",
+        processable_count
+    );
 
     // Process each speech segment
     let mut all_transcripts: Vec<(String, f64, f64)> = Vec::new();
@@ -580,33 +691,57 @@ async fn run_import<R: Runtime>(
         }
 
         // Transcribe
-        let (text, conf) = if use_parakeet {
+        let (text, conf) = if let Some(engine) = &gigaam_provider {
+            let text =
+                super::common::transcribe_gigaam_audio(engine.as_ref(), segment.samples.clone())
+                    .await
+                    .map_err(|e| anyhow!("GigaAM transcription failed on segment {}: {}", i, e))?;
+            (text, None)
+        } else if use_parakeet {
             let engine = parakeet_engine.as_ref().unwrap();
             let text = engine
                 .transcribe_audio(segment.samples.clone())
                 .await
                 .map_err(|e| anyhow!("Parakeet transcription failed on segment {}: {}", i, e))?;
-            (text, 0.9f32)
+            (text, Some(0.9f32))
         } else {
             let engine = whisper_engine.as_ref().unwrap();
             let (text, conf, _) = engine
                 .transcribe_audio_with_confidence(segment.samples.clone(), language.clone())
                 .await
                 .map_err(|e| anyhow!("Whisper transcription failed on segment {}: {}", i, e))?;
-            (text, conf)
+            (text, Some(conf))
         };
 
         let trimmed = text.trim();
         if !trimmed.is_empty() {
-            debug!(
-                "Segment {}/{}: {:.1}s, conf={:.2}, text='{}'",
-                i + 1, processable_count, segment_duration_sec, conf,
-                if trimmed.len() > 80 { let mut end = 80; while !trimmed.is_char_boundary(end) { end -= 1; } &trimmed[..end] } else { trimmed }
-            );
+            if let Some(conf) = conf {
+                debug!(
+                    "Segment {}/{}: {:.1}s, conf={:.2}, text='{}'",
+                    i + 1,
+                    processable_count,
+                    segment_duration_sec,
+                    conf,
+                    if trimmed.len() > 80 {
+                        let mut end = 80;
+                        while !trimmed.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        &trimmed[..end]
+                    } else {
+                        trimmed
+                    }
+                );
+                total_confidence += conf;
+            }
             all_transcripts.push((text, segment.start_timestamp_ms, segment.end_timestamp_ms));
-            total_confidence += conf;
         } else {
-            debug!("Segment {}/{}: {:.1}s — empty transcription", i + 1, processable_count, segment_duration_sec);
+            debug!(
+                "Segment {}/{}: {:.1}s — empty transcription",
+                i + 1,
+                processable_count,
+                segment_duration_sec
+            );
         }
     }
 
@@ -617,10 +752,12 @@ async fn run_import<R: Runtime>(
         0.0
     };
 
-    info!(
-        "Transcription complete: {} segments transcribed out of {}, avg confidence: {:.2}",
-        transcribed_count, processable_count, avg_confidence
-    );
+    if !use_gigaam {
+        info!(
+            "Transcription complete: {} segments transcribed out of {}, avg confidence: {:.2}",
+            transcribed_count, processable_count, avg_confidence
+        );
+    }
 
     // Check for cancellation
     if IMPORT_CANCELLED.load(Ordering::SeqCst) {
@@ -686,7 +823,6 @@ fn emit_progress<R: Runtime>(app: &AppHandle<R>, stage: &str, progress: u32, mes
     );
 }
 
-
 /// Create a new meeting with transcripts in the database
 async fn create_meeting_with_transcripts(
     pool: &sqlx::SqlitePool,
@@ -698,7 +834,10 @@ async fn create_meeting_with_transcripts(
     let now = chrono::Utc::now();
 
     // Start transaction
-    let mut conn = pool.acquire().await.map_err(|e| anyhow!("DB error: {}", e))?;
+    let mut conn = pool
+        .acquire()
+        .await
+        .map_err(|e| anyhow!("DB error: {}", e))?;
     let mut tx = sqlx::Connection::begin(&mut *conn)
         .await
         .map_err(|e| anyhow!("Failed to start transaction: {}", e))?;
@@ -841,17 +980,19 @@ async fn get_or_init_parakeet<R: Runtime>(
 }
 
 /// Get the configured model from database
-async fn get_configured_model<R: Runtime>(app: &AppHandle<R>, provider_type: &str) -> Result<String> {
+async fn get_configured_model<R: Runtime>(
+    app: &AppHandle<R>,
+    provider_type: &str,
+) -> Result<String> {
     let app_state = app
         .try_state::<AppState>()
         .ok_or_else(|| anyhow!("App state not available"))?;
 
-    let result: Option<(String, String)> = sqlx::query_as(
-        "SELECT provider, model FROM transcript_settings WHERE id = '1'",
-    )
-    .fetch_optional(app_state.db_manager.pool())
-    .await
-    .map_err(|e| anyhow!("Failed to query config: {}", e))?;
+    let result: Option<(String, String)> =
+        sqlx::query_as("SELECT provider, model FROM transcript_settings WHERE id = '1'")
+            .fetch_optional(app_state.db_manager.pool())
+            .await
+            .map_err(|e| anyhow!("Failed to query config: {}", e))?;
 
     match result {
         Some((provider, model)) => {
@@ -927,7 +1068,10 @@ pub async fn select_and_validate_audio_command<R: Runtime>(
         app_clone
             .dialog()
             .file()
-            .add_filter("Audio Files", &AUDIO_EXTENSIONS.iter().map(|s| *s).collect::<Vec<_>>())
+            .add_filter(
+                "Audio Files",
+                &AUDIO_EXTENSIONS.iter().map(|s| *s).collect::<Vec<_>>(),
+            )
             .blocking_pick_file()
     })
     .await
@@ -970,19 +1114,55 @@ pub async fn start_import_audio_command<R: Runtime>(
     model: Option<String>,
     provider: Option<String>,
 ) -> Result<ImportStarted, String> {
+    let selection = super::common::capture_gigaam_selection(
+        &app,
+        provider.as_deref(),
+        model.as_deref(),
+        language.as_deref(),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
     // Check if import is already in progress (guard will be acquired in start_import)
     if IMPORT_IN_PROGRESS.load(Ordering::SeqCst) {
         return Err("Import already in progress".to_string());
     }
 
     // Spawn import in background
-    tauri::async_runtime::spawn(async move {
-        let result = start_import(app, source_path, title, language, model, provider).await;
+    let worker = async move {
+        #[cfg(test)]
+        if let Some(context) = IMPORT_TEST_CONTEXT.try_with(Arc::clone).ok() {
+            if let Some((captured, resume)) = &context.capture_barrier {
+                captured.notify_one();
+                resume.notified().await;
+            }
+        }
+        let result = start_import_captured(
+            app,
+            source_path,
+            title,
+            language,
+            model,
+            provider,
+            selection,
+        )
+        .await;
 
         if let Err(e) = result {
             error!("Import failed: {}", e);
         }
-    });
+    };
+    #[cfg(test)]
+    let worker = {
+        let context = IMPORT_TEST_CONTEXT.try_with(Arc::clone).ok();
+        async move {
+            if let Some(context) = context {
+                IMPORT_TEST_CONTEXT.scope(context, worker).await;
+            } else {
+                worker.await;
+            }
+        }
+    };
+    tauri::async_runtime::spawn(worker);
 
     Ok(ImportStarted {
         message: "Import started".to_string(),
@@ -1035,8 +1215,9 @@ mod tests {
         assert_eq!(segments[0].audio_end_time, Some(1.5));
     }
 
-    #[test]
-    fn test_cancellation_flag() {
+    #[tokio::test]
+    async fn test_cancellation_flag() {
+        let _flags = ImportTestFlags::acquire().await;
         IMPORT_CANCELLED.store(false, Ordering::SeqCst);
         IMPORT_IN_PROGRESS.store(false, Ordering::SeqCst);
 
@@ -1058,7 +1239,11 @@ mod tests {
             // Should succeed and return a reasonable duration
             assert!(result.is_ok());
             let duration = result.unwrap();
-            assert!(duration > 0.0 && duration < 60.0, "Duration {} seems unreasonable", duration);
+            assert!(
+                duration > 0.0 && duration < 60.0,
+                "Duration {} seems unreasonable",
+                duration
+            );
         }
     }
 
@@ -1104,7 +1289,10 @@ mod tests {
 
         let result = validate_audio_file(&temp_file);
         assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("Unsupported format"));
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("Unsupported format"));
 
         // Cleanup
         let _ = std::fs::remove_file(temp_file);
@@ -1114,6 +1302,7 @@ mod tests {
     fn test_split_segment_at_silence_short_segment() {
         // Segment shorter than max — returned as-is
         let segment = crate::audio::vad::SpeechSegment {
+            start_sample: 0, end_sample: 0,
             samples: vec![0.1; 16000], // 1 second
             start_timestamp_ms: 0.0,
             end_timestamp_ms: 1000.0,
@@ -1133,6 +1322,7 @@ mod tests {
             samples[i] = 0.0;
         }
         let segment = crate::audio::vad::SpeechSegment {
+            start_sample: 0, end_sample: 0,
             samples,
             start_timestamp_ms: 0.0,
             end_timestamp_ms: 60_000.0,
@@ -1140,7 +1330,11 @@ mod tests {
         };
 
         let result = split_segment_at_silence(&segment, 25 * 16000);
-        assert!(result.len() >= 2, "Should split into at least 2 segments, got {}", result.len());
+        assert!(
+            result.len() >= 2,
+            "Should split into at least 2 segments, got {}",
+            result.len()
+        );
 
         // All sub-segments should have samples
         for (i, seg) in result.iter().enumerate() {
@@ -1148,7 +1342,9 @@ mod tests {
             assert!(
                 seg.start_timestamp_ms < seg.end_timestamp_ms,
                 "Segment {} has invalid timestamps: {} >= {}",
-                i, seg.start_timestamp_ms, seg.end_timestamp_ms
+                i,
+                seg.start_timestamp_ms,
+                seg.end_timestamp_ms
             );
         }
     }
@@ -1157,6 +1353,7 @@ mod tests {
     fn test_split_segment_at_silence_no_silence_uses_overlap() {
         // Continuous speech (constant energy) — should still split with overlap
         let segment = crate::audio::vad::SpeechSegment {
+            start_sample: 0, end_sample: 0,
             samples: vec![0.5f32; 60 * 16000], // 60 seconds of "speech"
             start_timestamp_ms: 0.0,
             end_timestamp_ms: 60_000.0,
@@ -1168,7 +1365,10 @@ mod tests {
 
         // Total samples should exceed input due to overlap
         let total_samples: usize = result.iter().map(|s| s.samples.len()).sum();
-        assert!(total_samples >= 60 * 16000, "Overlap should not lose samples");
+        assert!(
+            total_samples >= 60 * 16000,
+            "Overlap should not lose samples"
+        );
     }
 
     #[test]
@@ -1194,7 +1394,11 @@ mod tests {
         ];
 
         let result = write_transcripts_json(dir.path(), &segments);
-        assert!(result.is_ok(), "write_transcripts_json failed: {:?}", result);
+        assert!(
+            result.is_ok(),
+            "write_transcripts_json failed: {:?}",
+            result
+        );
 
         // Verify file exists and is valid JSON
         let path = dir.path().join("transcripts.json");
@@ -1254,8 +1458,8 @@ mod tests {
 
         // Step 1: Decode
         println!("Decoding {}...", audio_path);
-        let decoded = crate::audio::decoder::decode_audio_file(path)
-            .expect("Failed to decode audio file");
+        let decoded =
+            crate::audio::decoder::decode_audio_file(path).expect("Failed to decode audio file");
         println!(
             "Decoded: {:.2}s, {}Hz, {} channels, {} samples",
             decoded.duration_seconds,
@@ -1267,7 +1471,11 @@ mod tests {
         // Step 2: Resample to 16kHz mono
         println!("Resampling to 16kHz mono...");
         let samples = decoded.to_whisper_format();
-        println!("Resampled: {} samples ({:.2}s at 16kHz)", samples.len(), samples.len() as f64 / 16000.0);
+        println!(
+            "Resampled: {} samples ({:.2}s at 16kHz)",
+            samples.len(),
+            samples.len() as f64 / 16000.0
+        );
 
         // Step 3: Run VAD with both redemption times and compare
         for redemption_ms in [400u32, 2000] {
@@ -1281,13 +1489,15 @@ mod tests {
                     }
                     true
                 },
-            ).expect("VAD failed");
+            )
+            .expect("VAD failed");
 
             let total_segments = segments.len();
             println!("Found {} segments", total_segments);
 
             if !segments.is_empty() {
-                let durations: Vec<f64> = segments.iter()
+                let durations: Vec<f64> = segments
+                    .iter()
                     .map(|s| s.end_timestamp_ms - s.start_timestamp_ms)
                     .collect();
                 let total_speech: f64 = durations.iter().sum();
@@ -1319,5 +1529,828 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod file_provider_guard_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn gigaam_command_rejects_invalid_selection_before_background_operation() {
+        let _flags = ImportTestFlags::acquire().await;
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock application")
+            .handle()
+            .clone();
+        let directory = tempfile::tempdir().unwrap();
+        let missing = directory.path().join("nonexistent-synthetic-input.wav");
+        let path = missing.to_str().unwrap();
+        let active_before = IMPORT_IN_PROGRESS.load(Ordering::SeqCst);
+        let cancelled_before = IMPORT_CANCELLED.load(Ordering::SeqCst);
+        let result = start_import_audio_command(
+            app,
+            path.into(),
+            "synthetic-title".into(),
+            Some("ru".into()),
+            Some("unknown_model".into()),
+            Some("gigaam".into()),
+        )
+        .await;
+        let error = result
+            .err()
+            .expect("GigaAM command must reject synchronously");
+        assert!(error.contains("GigaAM"));
+        assert!(error.contains("model ID"));
+        assert_eq!(IMPORT_IN_PROGRESS.load(Ordering::SeqCst), active_before);
+        assert_eq!(IMPORT_CANCELLED.load(Ordering::SeqCst), cancelled_before);
+        assert!(!missing.exists());
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+    }
+}
+
+#[cfg(test)]
+mod gigaam_import_tests {
+    use super::*;
+    use crate::database::{manager::DatabaseManager, repositories::setting::SettingsRepository};
+
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    fn init_test_runtime() {
+        use sha2::Digest;
+        let runtime = std::env::var("GIGAAM_TEST_ORT_DLL").expect("pinned test ORT DLL");
+        assert_eq!(
+            format!(
+                "{:x}",
+                sha2::Sha256::digest(std::fs::read(&runtime).unwrap())
+            ),
+            "579b636403983254346a5c1d80bd28f1519cd1e284cd204f8d4ff41f8d711559"
+        );
+        ort::init_from(runtime)
+            .with_execution_providers([ort::execution_providers::CPUExecutionProvider::default()
+                .build()
+                .error_on_failure()])
+            .commit()
+            .unwrap();
+    }
+
+    pub(super) struct WorkerContext {
+        pub(super) root: PathBuf,
+        pub(super) provider: std::sync::Mutex<
+            Option<Arc<dyn crate::audio::transcription::provider::TranscriptionProvider>>,
+        >,
+        pub(super) capture_barrier: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+        pub(super) opened: Option<tokio::sync::mpsc::UnboundedSender<GigaamSelection>>,
+    }
+
+    async fn mock_app(root: &Path) -> AppHandle<tauri::test::MockRuntime> {
+        let db = DatabaseManager::new(
+            root.join("test.sqlite").to_str().unwrap(),
+            root.join("absent.sqlite").to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        app.manage(AppState { db_manager: db });
+        app.manage(crate::gigaam_engine::commands::GigaAMState::default());
+        app.handle().clone()
+    }
+
+    #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+    #[tokio::test]
+    async fn unsupported_platform_rejects_before_spawn_or_audio_inspection() {
+        let _flags = ImportTestFlags::acquire().await;
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let error = start_import_audio_command(
+            app.handle().clone(),
+            "absent-silence.wav".into(),
+            "synthetic".into(),
+            Some("ru".into()),
+            Some("v3_ctc".into()),
+            Some("gigaam".into()),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("requires Windows x64"));
+        assert!(!is_import_in_progress());
+    }
+
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    #[tokio::test]
+    async fn capture_explicit_model_never_needs_settings_and_rejects_invalid_input() {
+        let _flags = ImportTestFlags::acquire().await;
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        for id in ["v3_ctc", "v3_rnnt", "v3_e2e_ctc", "v3_e2e_rnnt"] {
+            let selection = super::super::common::capture_gigaam_selection(
+                app.handle(),
+                Some("gigaam"),
+                Some(id),
+                Some("ru"),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(selection.model(), id);
+            assert_eq!(selection.language(), "ru");
+        }
+        assert!(super::super::common::capture_gigaam_selection(
+            app.handle(),
+            Some("gigaam"),
+            None,
+            None
+        )
+        .await
+        .is_err());
+        for (model, language) in [("unknown", "ru"), ("v3_ctc", "en")] {
+            assert!(start_import(
+                app.handle().clone(),
+                "absent.wav".into(),
+                "synthetic".into(),
+                Some(language.into()),
+                Some(model.into()),
+                Some("gigaam".into())
+            )
+            .await
+            .is_err());
+        }
+        assert!(super::super::common::capture_gigaam_selection(
+            app.handle(),
+            None,
+            None,
+            Some("en")
+        )
+        .await
+        .unwrap()
+        .is_none());
+        assert!(super::super::common::capture_gigaam_selection(
+            app.handle(),
+            Some("parakeet"),
+            None,
+            None
+        )
+        .await
+        .unwrap()
+        .is_none());
+    }
+
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    #[tokio::test]
+    async fn captured_selection_survives_settings_change_and_requires_matching_setting() {
+        let root = tempfile::tempdir().unwrap();
+        let app = mock_app(root.path()).await;
+        let state = app.state::<AppState>();
+        let pool = state.db_manager.pool();
+        SettingsRepository::save_transcript_config(pool, "gigaam", "v3_ctc")
+            .await
+            .unwrap();
+        let selected =
+            super::super::common::capture_gigaam_selection(&app, Some("gigaam"), None, Some("ru"))
+                .await
+                .unwrap()
+                .unwrap();
+        SettingsRepository::save_transcript_config(pool, "parakeet", "other")
+            .await
+            .unwrap();
+        assert_eq!(selected.model(), "v3_ctc");
+        assert_eq!(selected.language(), "ru");
+        assert!(
+            super::super::common::capture_gigaam_selection(&app, Some("gigaam"), None, None)
+                .await
+                .is_err()
+        );
+        let explicit = super::super::common::capture_gigaam_selection(
+            &app,
+            Some("gigaam"),
+            Some("v3_rnnt"),
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(explicit.model(), "v3_rnnt");
+    }
+
+    #[tokio::test]
+    async fn real_persistence_preserves_outer_timestamps_punctuation_and_no_confidence() {
+        let root = tempfile::tempdir().unwrap();
+        let app = mock_app(root.path()).await;
+        let segments =
+            create_transcript_segments(&[("Синтетический текст, проверка!".into(), 1250., 29000.)]);
+        let state = app.state::<AppState>();
+        let id = create_meeting_with_transcripts(
+            state.db_manager.pool(),
+            "synthetic",
+            &segments,
+            root.path().to_string_lossy().into(),
+        )
+        .await
+        .unwrap();
+        write_transcripts_json(root.path(), &segments).unwrap();
+        write_import_metadata(root.path(), &id, "synthetic", 30., "audio.wav", "import").unwrap();
+        let row: (String, f64, f64) = sqlx::query_as("SELECT transcript, audio_start_time, audio_end_time FROM transcripts WHERE meeting_id = ?").bind(id).fetch_one(state.db_manager.pool()).await.unwrap();
+        assert_eq!(row, (segments[0].text.clone(), 1.25, 29.));
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.path().join("transcripts.json")).unwrap())
+                .unwrap();
+        assert_eq!(json["segments"][0]["text"], segments[0].text);
+        assert!(json["segments"][0].get("confidence").is_none());
+        assert_eq!(json["total_segments"], 1);
+    }
+
+    #[tokio::test]
+    async fn gigaam_inference_failure_is_not_empty_success() {
+        use crate::audio::transcription::provider::{
+            TranscriptResult, TranscriptionError, TranscriptionProvider,
+        };
+        struct FailingProvider;
+        #[async_trait::async_trait]
+        impl TranscriptionProvider for FailingProvider {
+            async fn transcribe(
+                &self,
+                _audio: Vec<f32>,
+                _language: Option<String>,
+            ) -> std::result::Result<TranscriptResult, TranscriptionError> {
+                Err(TranscriptionError::EngineFailed(
+                    "synthetic inference failure".into(),
+                ))
+            }
+            async fn is_model_loaded(&self) -> bool {
+                true
+            }
+            async fn get_current_model(&self) -> Option<String> {
+                Some("v3_ctc".into())
+            }
+            fn provider_name(&self) -> &'static str {
+                "gigaam"
+            }
+        }
+        let error = super::super::common::transcribe_gigaam_audio(&FailingProvider, vec![0.; 1600])
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("synthetic inference failure"));
+    }
+
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    #[tokio::test]
+    #[ignore = "requires existing synthetic speech WAV; exercises actual command workers"]
+    async fn command_worker_error_cancel_and_omitted_model_snapshot() {
+        use crate::audio::transcription::provider::{
+            TranscriptResult, TranscriptionError, TranscriptionProvider,
+        };
+        use std::sync::atomic::AtomicUsize;
+        use tauri::Listener;
+        use tokio::sync::Notify;
+        struct ControlledProvider {
+            entered: Arc<Notify>,
+            release: Arc<Notify>,
+            finished: Arc<AtomicBool>,
+            dropped: Arc<AtomicBool>,
+            fail: bool,
+            calls: AtomicUsize,
+            total: usize,
+        }
+        impl Drop for ControlledProvider {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+        #[async_trait::async_trait]
+        impl TranscriptionProvider for ControlledProvider {
+            async fn transcribe(
+                &self,
+                _audio: Vec<f32>,
+                _language: Option<String>,
+            ) -> std::result::Result<TranscriptResult, TranscriptionError> {
+                let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+                if call == self.total {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                    self.finished.store(true, Ordering::SeqCst);
+                    if self.fail {
+                        return Err(TranscriptionError::EngineFailed(
+                            "synthetic worker inference failure".into(),
+                        ));
+                    }
+                }
+                Ok(TranscriptResult {
+                    text: "Синтетический текст, проверка!".into(),
+                    confidence: None,
+                    is_partial: false,
+                })
+            }
+            async fn is_model_loaded(&self) -> bool {
+                true
+            }
+            async fn get_current_model(&self) -> Option<String> {
+                Some("v3_ctc".into())
+            }
+            fn provider_name(&self) -> &'static str {
+                "gigaam"
+            }
+        }
+        let _flags = ImportTestFlags::acquire().await;
+        init_test_runtime();
+        let source = std::env::var("GIGAAM_TEST_WAV").unwrap();
+        let pcm = decode_audio_file(Path::new(&source))
+            .unwrap()
+            .to_whisper_format();
+        let vad =
+            get_speech_chunks_with_progress(&pcm, VAD_REDEMPTION_TIME_MS, |_, _| true).unwrap();
+        let total = vad
+            .iter()
+            .flat_map(|segment| {
+                if segment.samples.len() > 25 * 16000 {
+                    split_segment_at_silence(segment, 25 * 16000)
+                } else {
+                    vec![segment.clone()]
+                }
+            })
+            .filter(|segment| segment.samples.len() >= 1600)
+            .count();
+        assert!(total > 0);
+        for mode in ["failure", "cancel", "snapshot"] {
+            let root = tempfile::tempdir().unwrap();
+            let app = mock_app(root.path()).await;
+            SettingsRepository::save_transcript_config(
+                app.state::<AppState>().db_manager.pool(),
+                "gigaam",
+                "v3_ctc",
+            )
+            .await
+            .unwrap();
+            let entered = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            let finished = Arc::new(AtomicBool::new(false));
+            let dropped = Arc::new(AtomicBool::new(false));
+            let provider = Arc::new(ControlledProvider {
+                entered: entered.clone(),
+                release: release.clone(),
+                finished: finished.clone(),
+                dropped: dropped.clone(),
+                fail: mode == "failure",
+                calls: AtomicUsize::new(0),
+                total,
+            });
+            let weak = Arc::downgrade(&provider);
+            let captured = Arc::new(Notify::new());
+            let resume = Arc::new(Notify::new());
+            let (opened, mut selections) = tokio::sync::mpsc::unbounded_channel();
+            let context = Arc::new(WorkerContext {
+                root: root.path().join("output"),
+                provider: std::sync::Mutex::new(Some(provider)),
+                capture_barrier: Some((captured.clone(), resume.clone())),
+                opened: Some(opened),
+            });
+            let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+            let errors = events.clone();
+            app.listen("import-error", move |event| {
+                let _ = errors.send((false, event.payload().to_owned()));
+            });
+            app.listen("import-complete", move |event| {
+                let _ = events.send((true, event.payload().to_owned()));
+            });
+            IMPORT_TEST_CONTEXT
+                .scope(
+                    context,
+                    start_import_audio_command(
+                        app.clone(),
+                        source.clone(),
+                        "synthetic-worker".into(),
+                        Some("ru".into()),
+                        None,
+                        Some("gigaam".into()),
+                    ),
+                )
+                .await
+                .unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(30), captured.notified())
+                .await
+                .unwrap();
+            // This is after capture and command spawn, before the worker opens.
+            SettingsRepository::save_transcript_config(
+                app.state::<AppState>().db_manager.pool(),
+                "gigaam",
+                "v3_rnnt",
+            )
+            .await
+            .unwrap();
+            resume.notify_one();
+            let selection =
+                tokio::time::timeout(std::time::Duration::from_secs(30), selections.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(selection.model(), "v3_ctc");
+            assert_eq!(selection.language(), "ru");
+            tokio::time::timeout(std::time::Duration::from_secs(30), entered.notified())
+                .await
+                .unwrap();
+            assert!(!finished.load(Ordering::SeqCst));
+            assert!(!dropped.load(Ordering::SeqCst));
+            assert!(weak.upgrade().is_some());
+            if mode == "cancel" {
+                cancel_import_command().await.unwrap();
+                assert!(is_import_in_progress());
+                assert!(!dropped.load(Ordering::SeqCst));
+            }
+            release.notify_one();
+            let (success, payload) =
+                tokio::time::timeout(std::time::Duration::from_secs(30), received.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while is_import_in_progress() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(finished.load(Ordering::SeqCst));
+            assert!(dropped.load(Ordering::SeqCst));
+            assert!(weak.upgrade().is_none());
+            let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM meetings")
+                .fetch_one(app.state::<AppState>().db_manager.pool())
+                .await
+                .unwrap();
+            if mode == "snapshot" {
+                assert!(success, "{payload}");
+                assert_eq!(count, 1);
+                let (text,): (String,) = sqlx::query_as("SELECT transcript FROM transcripts")
+                    .fetch_one(app.state::<AppState>().db_manager.pool())
+                    .await
+                    .unwrap();
+                assert_eq!(text, "Синтетический текст, проверка!");
+            } else {
+                assert!(!success, "{payload}");
+                assert!(payload.contains(if mode == "cancel" {
+                    "cancelled"
+                } else {
+                    "synthetic worker inference failure"
+                }));
+                assert_eq!(count, 0);
+                if mode == "cancel" {
+                    assert_eq!(
+                        std::fs::read_dir(root.path().join("output"))
+                            .unwrap()
+                            .count(),
+                        0
+                    );
+                }
+            }
+            assert!(received.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_import_creates_no_meeting_or_output() {
+        let _flags = ImportTestFlags::acquire().await;
+        let root = tempfile::tempdir().unwrap();
+        let app = mock_app(root.path()).await;
+        let source = root.path().join("synthetic.wav");
+        std::fs::write(&source, b"not decoded after cancellation").unwrap();
+        IMPORT_CANCELLED.store(true, Ordering::SeqCst);
+        let result = run_import(
+            app.clone(),
+            source.to_string_lossy().into(),
+            "synthetic".into(),
+            Some("ru".into()),
+            Some("v3_ctc".into()),
+            Some("gigaam".into()),
+            Some(GigaamSelection::capture("gigaam", "v3_ctc", Some("ru")).unwrap()),
+            Some(root.path().join("output")),
+        )
+        .await;
+        IMPORT_CANCELLED.store(false, Ordering::SeqCst);
+        assert!(result.unwrap_err().to_string().contains("cancelled"));
+        assert!(!root.path().join("output").exists());
+        let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM meetings")
+            .fetch_one(app.state::<AppState>().db_manager.pool())
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    #[tokio::test]
+    #[ignore = "requires task-scoped cached Whisper/Parakeet weights and English synthetic WAV"]
+    async fn successful_legacy_imports_preserve_results_and_globals() {
+        let _engines = super::super::common::LEGACY_TEST_ENGINE_LOCK.lock().await;
+        use crate::{
+            parakeet_engine::commands::PARAKEET_ENGINE, whisper_engine::commands::WHISPER_ENGINE,
+        };
+        struct RestoreEngines {
+            whisper: Option<Arc<WhisperEngine>>,
+            parakeet: Option<Arc<ParakeetEngine>>,
+        }
+        impl Drop for RestoreEngines {
+            fn drop(&mut self) {
+                *WHISPER_ENGINE
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()) = self.whisper.take();
+                *PARAKEET_ENGINE
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()) = self.parakeet.take();
+            }
+        }
+        let _flags = ImportTestFlags::acquire().await;
+        init_test_runtime();
+        let root = tempfile::tempdir().unwrap();
+        let app = mock_app(root.path()).await;
+        let source = std::env::var("GIGAAM_TEST_LEGACY_WAV").unwrap();
+        use sha2::Digest;
+        assert_eq!(
+            format!(
+                "{:x}",
+                sha2::Sha256::digest(std::fs::read(&source).unwrap())
+            ),
+            "1eb645414fb61898b1b0c2df5b5eb077948a6ee95b1bbff214e70ef09bef75f4"
+        );
+        let whisper = Arc::new(
+            WhisperEngine::new_with_models_dir(Some(
+                std::env::var("GIGAAM_TEST_WHISPER_MODELS_DIR")
+                    .unwrap()
+                    .into(),
+            ))
+            .unwrap(),
+        );
+        let parakeet = Arc::new(
+            ParakeetEngine::new_with_models_dir(Some(
+                std::env::var("GIGAAM_TEST_PARAKEET_MODELS_DIR")
+                    .unwrap()
+                    .into(),
+            ))
+            .unwrap(),
+        );
+        let _restore = RestoreEngines {
+            whisper: WHISPER_ENGINE.lock().unwrap().replace(whisper),
+            parakeet: PARAKEET_ENGINE.lock().unwrap().replace(parakeet),
+        };
+        for (provider, variable) in [
+            (None, "GIGAAM_TEST_WHISPER_MODEL"),
+            (Some("parakeet"), "GIGAAM_TEST_PARAKEET_MODEL"),
+        ] {
+            let result = run_import(
+                app.clone(),
+                source.clone(),
+                format!("synthetic-{}", provider.unwrap_or("whisper")),
+                Some("en".into()),
+                Some(std::env::var(variable).unwrap()),
+                provider.map(str::to_owned),
+                None,
+                Some(root.path().join("output")),
+            )
+            .await
+            .unwrap();
+            assert!(result.segments_count > 0);
+            let state = app.state::<AppState>();
+            let rows: Vec<(String, f64, f64)> = sqlx::query_as("SELECT transcript, audio_start_time, audio_end_time FROM transcripts WHERE meeting_id = ? ORDER BY audio_start_time").bind(&result.meeting_id).fetch_all(state.db_manager.pool()).await.unwrap();
+            let normalized = rows
+                .iter()
+                .map(|row| {
+                    row.0
+                        .to_lowercase()
+                        .chars()
+                        .map(|ch| if ch.is_alphanumeric() { ch } else { ' ' })
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(
+                normalized.contains("local transcription engine")
+                    && normalized.contains("quick brown"),
+                "{normalized}"
+            );
+            let (folder,): (String,) =
+                sqlx::query_as("SELECT folder_path FROM meetings WHERE id = ?")
+                    .bind(&result.meeting_id)
+                    .fetch_one(state.db_manager.pool())
+                    .await
+                    .unwrap();
+            let json: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(Path::new(&folder).join("transcripts.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(rows.len(), result.segments_count);
+            assert_eq!(json["segments"].as_array().unwrap().len(), rows.len());
+            for (row, segment) in rows.iter().zip(json["segments"].as_array().unwrap()) {
+                assert!(!row.0.trim().is_empty());
+                assert!(row.1 >= 0. && row.2 > row.1 && row.2 <= result.duration_seconds + 0.1);
+                assert_eq!(segment["text"], row.0);
+                assert_eq!(segment["audio_start_time"].as_f64(), Some(row.1));
+                assert_eq!(segment["audio_end_time"].as_f64(), Some(row.2));
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    #[tokio::test]
+    #[ignore = "requires pinned CPU DLL, four verified packages and synthetic WAV"]
+    async fn model_backed_import_all_four_models() {
+        let _engines = super::super::common::LEGACY_TEST_ENGINE_LOCK.lock().await;
+        let _flags = ImportTestFlags::acquire().await;
+        let runtime = std::env::var("GIGAAM_TEST_ORT_DLL").unwrap();
+        use sha2::Digest;
+        assert_eq!(
+            format!(
+                "{:x}",
+                sha2::Sha256::digest(std::fs::read(&runtime).unwrap())
+            ),
+            "579b636403983254346a5c1d80bd28f1519cd1e284cd204f8d4ff41f8d711559"
+        );
+        ort::init_from(runtime)
+            .with_execution_providers([ort::execution_providers::CPUExecutionProvider::default()
+                .build()
+                .error_on_failure()])
+            .commit()
+            .unwrap();
+        let source = std::env::var("GIGAAM_TEST_WAV").unwrap();
+        assert_eq!(
+            format!(
+                "{:x}",
+                sha2::Sha256::digest(std::fs::read(&source).unwrap())
+            ),
+            "034a71efec3f2eb19b44093ba8f029a5d9e90db64ef4a2d14a5d4f08f8731659"
+        );
+        let root = tempfile::tempdir().unwrap();
+        let app = mock_app(root.path()).await;
+        let manager = Arc::new(crate::gigaam_engine::downloads::DownloadManager::new(
+            std::env::var("GIGAAM_TEST_PROVIDER_ROOT").unwrap().into(),
+            crate::gigaam_engine::catalog::catalog().unwrap(),
+        ));
+        *app.state::<crate::gigaam_engine::commands::GigaAMState>()
+            .0
+            .lock()
+            .await = Some(manager.clone());
+        IMPORT_CANCELLED.store(false, Ordering::SeqCst);
+        for id in ["v3_ctc", "v3_rnnt", "v3_e2e_ctc", "v3_e2e_rnnt"] {
+            let selection = super::super::common::capture_gigaam_selection(
+                &app,
+                Some("gigaam"),
+                Some(id),
+                Some("ru"),
+            )
+            .await
+            .unwrap();
+            SettingsRepository::save_transcript_config(
+                app.state::<AppState>().db_manager.pool(),
+                "whisper",
+                "wrong",
+            )
+            .await
+            .unwrap();
+            let result = run_import(
+                app.clone(),
+                source.clone(),
+                format!("synthetic-{id}"),
+                Some("ru".into()),
+                Some(id.into()),
+                Some("gigaam".into()),
+                selection,
+                Some(root.path().join("recordings")),
+            )
+            .await
+            .unwrap();
+            assert!(result.segments_count > 0);
+            let state = app.state::<AppState>();
+            let (folder,): (String,) =
+                sqlx::query_as("SELECT folder_path FROM meetings WHERE id = ?")
+                    .bind(&result.meeting_id)
+                    .fetch_one(state.db_manager.pool())
+                    .await
+                    .unwrap();
+            let rows: Vec<(String, f64, f64)> = sqlx::query_as("SELECT transcript, audio_start_time, audio_end_time FROM transcripts WHERE meeting_id = ? ORDER BY audio_start_time").bind(&result.meeting_id).fetch_all(state.db_manager.pool()).await.unwrap();
+            assert_eq!(rows.len(), result.segments_count);
+            let text = rows
+                .iter()
+                .map(|row| row.0.to_lowercase())
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(text.contains("сегодня") && text.contains("распознавание"));
+            for row in &rows {
+                assert!(row.1 >= 0. && row.2 > row.1 && row.2 <= result.duration_seconds + 0.1);
+            }
+            let json: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(Path::new(&folder).join("transcripts.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(json["total_segments"].as_u64(), Some(rows.len() as u64));
+            for segment in json["segments"].as_array().unwrap() {
+                assert!(segment.get("confidence").is_none());
+            }
+        }
+        // A missing/corrupt package must fail through the real import route,
+        // without creating a database success or invoking a legacy engine.
+        let broken = Arc::new(crate::gigaam_engine::downloads::DownloadManager::new(
+            root.path().join("broken-packages"),
+            crate::gigaam_engine::catalog::catalog().unwrap(),
+        ));
+        let corrupt_dir = broken.package_dir("v3_ctc").unwrap();
+        std::fs::create_dir_all(&corrupt_dir).unwrap();
+        let package = crate::gigaam_engine::catalog::catalog()
+            .unwrap()
+            .into_iter()
+            .find(|package| package.name == "v3_ctc")
+            .unwrap();
+        let model_file = package
+            .files
+            .iter()
+            .find(|file| file.path.ends_with(".onnx"))
+            .unwrap();
+        let model_filename = Path::new(&model_file.path).file_name().unwrap();
+        std::fs::write(
+            corrupt_dir.join(model_filename),
+            b"synthetic corrupt ONNX sentinel",
+        )
+        .unwrap();
+        *app.state::<crate::gigaam_engine::commands::GigaAMState>()
+            .0
+            .lock()
+            .await = Some(broken);
+        let selection = GigaamSelection::capture("gigaam", "v3_ctc", Some("ru")).unwrap();
+        let error = run_import(
+            app.clone(),
+            source.clone(),
+            "synthetic-broken".into(),
+            Some("ru".into()),
+            Some("v3_ctc".into()),
+            Some("gigaam".into()),
+            Some(selection),
+            Some(root.path().join("failures")),
+        )
+        .await
+        .unwrap_err();
+        assert!(!error.to_string().contains("Whisper"));
+        let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM meetings")
+            .fetch_one(app.state::<AppState>().db_manager.pool())
+            .await
+            .unwrap();
+        assert_eq!(count, 4);
+        // Both legacy routes retain their existing engine initialization errors.
+        for (provider, expected) in [
+            (None, "Whisper engine not initialized"),
+            (Some("parakeet"), "Parakeet engine not initialized"),
+        ] {
+            let error = run_import(
+                app.clone(),
+                source.clone(),
+                "synthetic-legacy".into(),
+                None,
+                Some("synthetic-missing-model".into()),
+                provider.map(str::to_owned),
+                None,
+                Some(root.path().join("legacy")),
+            )
+            .await
+            .unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+        let silence = root.path().join("synthetic-silence.wav");
+        let mut wav = Vec::new();
+        let data_len = 16000u32 * 2;
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&16000u32.to_le_bytes());
+        wav.extend_from_slice(&32000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        wav.resize(44 + data_len as usize, 0);
+        std::fs::write(&silence, wav).unwrap();
+        let selection = GigaamSelection::capture("gigaam", "v3_ctc", Some("ru")).unwrap();
+        let result = run_import(
+            app.clone(),
+            silence.to_string_lossy().into(),
+            "synthetic-silence".into(),
+            Some("ru".into()),
+            Some("v3_ctc".into()),
+            Some("gigaam".into()),
+            Some(selection),
+            Some(root.path().join("silence-output")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.segments_count, 0);
+        let (count,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM transcripts WHERE meeting_id = ?")
+                .bind(result.meeting_id)
+                .fetch_one(app.state::<AppState>().db_manager.pool())
+                .await
+                .unwrap();
+        assert_eq!(count, 0);
     }
 }

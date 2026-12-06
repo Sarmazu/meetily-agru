@@ -77,7 +77,6 @@ This document provides a quick overview of all available CI/CD workflows in this
 **Key Features:**
 - Support for Ubuntu 22.04 and 24.04
 - Multiple bundle formats (DEB, AppImage, RPM)
-- Tauri updater signing
 - AppImage compatibility fixes
 - Package verification
 
@@ -128,41 +127,21 @@ This document provides a quick overview of all available CI/CD workflows in this
 
 ---
 
-### 7. **release.yml** - Production Release
-**Purpose:** Create official releases with signed binaries
+### 7. **release.yml** - Meetily AGRU release
 
-**Key Features:**
-- Signing REQUIRED
-- Creates GitHub Release (draft)
-- Version tags from `tauri.conf.json`
-- Uploads release assets
-- **macOS and Windows only** (Linux excluded from production releases)
-- Auto-generates `latest.json` for Tauri updater
-- **Auto-increment versioning**: If tag exists, auto-increments (e.g., `0.1.1` -> `0.1.1.1` -> `0.1.1.2`, up to `.100`)
+Run **Release Meetily AGRU** manually from `main`. It checks that Tauri, Cargo,
+the Cargo lockfile and the frontend agree on a three-component version. An
+existing `agru-v<version>` tag or draft blocks another release of that version.
 
-**Triggers:**
-- Manual dispatch only
-
-**Use When:**
-- Ready to publish a new version
-- Creating official release artifacts
-
-**Outputs:**
-- GitHub Release (draft)
-- macOS: DMG installer, app.tar.gz (updater), .sig
-- Windows: MSI installer (signed), NSIS installer (signed), .sig files
-- Updater manifest: latest.json
-- Release notes auto-generated
-
-**Version Behavior:**
-- If `v0.1.1` tag doesn't exist: creates `v0.1.1`
-- If `v0.1.1` exists: creates `v0.1.1.1`
-- If `v0.1.1.1` exists: creates `v0.1.1.2`
-- Maximum: `v0.1.1.100` (then update `tauri.conf.json`)
-
-**Note:** Linux builds are not included in releases. Use `build-linux.yml` for Linux testing.
-
----
+Windows MSI and NSIS, macOS DMG and Linux DEB and AppImage are built before the
+workflow creates a draft. The draft contains the installers and SHA256SUMS.txt.
+Enable `sign-binaries` to use the fork's Windows and macOS signing credentials.
+The same draft contains the signed updater assets and `latest.json`.
+Configure `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`
+in GitHub Actions Secrets for `Sarmazu/meetily-agru`. The private key must match
+the public key in the Tauri configuration. The workflow verifies all signatures
+before it creates the draft. Publish stable AGRU releases as the latest release
+so the updater can retrieve the manifest.
 
 ### 8. **pr-main-check.yml** - Validation Check
 **Purpose:** Quick validation of version and configuration
@@ -256,7 +235,7 @@ Standalone (don't use build.yml):
 | `build-windows.yml` | Windows | Optional | Medium | 30 days | Windows dev |
 | `build-linux.yml` | Linux | Optional | Medium | 30 days | Linux dev |
 | `build-test.yml` | All | ON | Slow | 30 days | Pre-release |
-| `release.yml` | macOS + Windows | REQUIRED | Slow | Permanent | Release |
+| `release.yml` | All | Optional (Windows/macOS) | Slow | Permanent | Draft release |
 
 ---
 
@@ -275,7 +254,7 @@ meetily-{workflow}-{platform}-{target}-{version}
 
 ## Required Secrets
 
-All workflows require these secrets to be configured:
+Signed builds use the platform credentials below.
 
 ### macOS Signing
 - `APPLE_CERTIFICATE` - Developer ID certificate (base64)
@@ -291,10 +270,6 @@ All workflows require these secrets to be configured:
 - `SM_CLIENT_CERT_FILE_B64` - Client cert (base64)
 - `SM_CLIENT_CERT_PASSWORD` - Client cert password
 - `SM_CODE_SIGNING_CERT_SHA1_HASH` - Certificate hash
-
-### Tauri Updater (All Platforms)
-- `TAURI_SIGNING_PRIVATE_KEY` - Ed25519 private key
-- `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` - Key password
 
 ### Application Configuration
 - `MEETILY_RSA_PUBLIC_KEY` - License validation public key

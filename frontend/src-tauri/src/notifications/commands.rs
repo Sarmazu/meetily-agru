@@ -1,5 +1,5 @@
 use crate::notifications::{
-    types::Notification,
+    types::{Notification, NotificationSubmission},
     settings::NotificationSettings,
     manager::NotificationManager,
 };
@@ -7,7 +7,7 @@ use crate::notifications::{
 use anyhow::Result;
 use log::{info as log_info, error as log_error};
 use tauri::{State, AppHandle, Runtime, Wry};
-use tauri_plugin_notification::NotificationExt;
+
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
@@ -80,7 +80,7 @@ pub async fn request_notification_permission(
 pub async fn show_notification(
     notification: Notification,
     manager_state: State<'_, NotificationManagerState<Wry>>
-) -> Result<(), String> {
+) -> Result<NotificationSubmission, String> {
     log_info!(
         "Notification requested; type={}, outcome=attempting",
         notification.notification_type.log_label()
@@ -88,8 +88,7 @@ pub async fn show_notification(
 
     let manager_lock = manager_state.read().await;
     if let Some(manager) = manager_lock.as_ref() {
-        manager.show_notification(notification).await
-            .map_err(|e| format!("Failed to show notification: {}", e))
+        Ok(manager.submit_notification(notification).await)
     } else {
         Err("Notification manager not initialized".to_string())
     }
@@ -115,7 +114,7 @@ pub async fn show_test_notification(
 #[tauri::command]
 pub async fn is_dnd_active(
     manager_state: State<'_, NotificationManagerState<Wry>>
-) -> Result<bool, String> {
+) -> Result<Option<bool>, String> {
     let manager_lock = manager_state.read().await;
     if let Some(manager) = manager_lock.as_ref() {
         Ok(manager.is_dnd_active().await)
@@ -128,7 +127,7 @@ pub async fn is_dnd_active(
 #[tauri::command]
 pub async fn get_system_dnd_status(
     manager_state: State<'_, NotificationManagerState<Wry>>
-) -> Result<bool, String> {
+) -> Result<Option<bool>, String> {
     let manager_lock = manager_state.read().await;
     if let Some(manager) = manager_lock.as_ref() {
         Ok(manager.get_system_dnd_status().await)
@@ -334,29 +333,7 @@ pub async fn show_recording_started_notification<R: Runtime>(
                     return Ok(());
                 }
 
-                // Fallback: Use Tauri's notification API directly
-                let title = "Meetily";
-                let body = match meeting_name {
-                    Some(name) => format!("Recording started for meeting: {}", name),
-                    None => "Recording has started. Please inform others in the meeting that you are recording.".to_string(),
-                };
-
-                log_info!("Notification fallback; type=recording_started, outcome=attempting");
-
-                match app_handle.notification().builder()
-                    .title(title)
-                    .body(body)
-                    .show()
-                {
-                    Ok(_) => {
-                        log_info!("Notification fallback; type=recording_started, outcome=shown");
-                        Ok(())
-                    }
-                    Err(_e) => {
-                        log_error!("Notification fallback; type=recording_started, outcome=failed");
-                        Err(anyhow::anyhow!("Failed to show notification: {}", _e))
-                    }
-                }
+                Err(anyhow::anyhow!("Notification manager initialization failed"))
             }
         }
     }
@@ -384,26 +361,7 @@ pub async fn show_recording_stopped_notification<R: Runtime>(
             return Ok(());
         }
 
-        // Use direct Tauri notification as fallback for stop notification
-        let title = "Meetily";
-        let body = "Recording has stopped";
-
-        log_info!("Notification fallback; type=recording_stopped, outcome=attempting");
-
-        match app_handle.notification().builder()
-            .title(title)
-            .body(body)
-            .show()
-        {
-            Ok(_) => {
-                log_info!("Notification fallback; type=recording_stopped, outcome=shown");
-                Ok(())
-            }
-            Err(e) => {
-                log_error!("Notification fallback; type=recording_stopped, outcome=failed");
-                Err(anyhow::anyhow!("Failed to show notification: {}", e))
-            }
-        }
+        Err(anyhow::anyhow!("Notification manager not initialized"))
     }
 }
 

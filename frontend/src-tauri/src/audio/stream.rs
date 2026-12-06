@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, atomic::AtomicU64};
 use anyhow::Result;
 use cpal::traits::{DeviceTrait, StreamTrait};
 use cpal::{Device, Stream, SupportedStreamConfig};
@@ -58,6 +58,11 @@ pub struct AudioStream {
     backend: StreamBackend,
     #[cfg(target_os = "linux")]
     delivery: Option<Arc<AtomicBool>>,
+
+    source_lease: super::speech_coverage::SourceLease,
+    source_endpoint: Option<String>,
+    microphone_binding: Option<crate::microphone_gesture::Binding>,
+    binding_lease: crate::microphone_gesture::CaptureLease,
 }
 
 // SAFETY: AudioStream contains StreamBackend which we've marked as Send
@@ -185,22 +190,40 @@ impl AudioStream {
             state.clone(),
             config.sample_rate().0,
             config.channels(),
-            device_type,
+            device_type.clone(),
             recording_sender,
         );
 
         // Build the appropriate stream based on sample format
-        let stream = Self::build_stream(&cpal_device, &config, capture.clone())?;
+        let binding_lease = crate::microphone_gesture::CaptureLease::default();
+        let binding_token = binding_lease.callback_token();
+        let source_lease=super::speech_coverage::SourceLease::new(device_type.clone());
+        let source_token=source_lease.token();
+        let authority=super::recording_commands::speech_authority();
+        let stream = Self::build_stream(&cpal_device, &config, capture.clone(), binding_token.clone(), source_token, device_type.clone(), authority)?;
+        #[cfg(windows)]
+        let source_endpoint=if device.identity_ambiguous {None} else {super::devices::platform::windows::endpoint_id(&cpal_device)};
+        #[cfg(not(windows))]
+        let source_endpoint=None;
 
         // Start the stream
         stream.play()?;
         info!("CPAL stream started for device: {}", device.name);
 
+        let microphone_binding = if device_type == DeviceType::Microphone {
+            #[cfg(windows)]
+            let endpoint_id = super::devices::platform::windows::endpoint_id(&cpal_device);
+            #[cfg(not(windows))]
+            let endpoint_id = None;
+            Some(crate::microphone_gesture::Binding { endpoint_id, ambiguous: device.identity_ambiguous })
+        } else { None };
         Ok(Self {
             device,
             backend: StreamBackend::Cpal(stream),
             #[cfg(target_os = "linux")]
             delivery: None,
+
+            microphone_binding, binding_lease, source_lease, source_endpoint,
         })
     }
 
@@ -239,7 +262,7 @@ impl AudioStream {
             state.clone(),
             sample_rate,
             1, // Core Audio tap is MONO (not stereo!)
-            device_type,
+            device_type.clone(),
             recording_sender,
         );
 
@@ -294,6 +317,8 @@ impl AudioStream {
             backend: StreamBackend::CoreAudio {
                 task: Some(task),
             },
+            microphone_binding: None, binding_lease: crate::microphone_gesture::CaptureLease::default(),
+            source_lease: super::speech_coverage::SourceLease::new(device_type), source_endpoint:None,
         })
     }
 
@@ -325,7 +350,7 @@ impl AudioStream {
             state.clone(),
             sample_rate,
             channels,
-            device_type,
+            device_type.clone(),
             recording_sender,
         );
 
@@ -382,6 +407,10 @@ impl AudioStream {
         Ok(Self {
             device: device.clone(),
             delivery: Some(delivery),
+            source_lease: super::speech_coverage::SourceLease::new(device_type),
+            source_endpoint: None,
+            microphone_binding: None,
+            binding_lease: crate::microphone_gesture::CaptureLease::default(),
             backend: StreamBackend::Pulse {
                 should_finish,
                 worker_error,
@@ -422,7 +451,7 @@ impl AudioStream {
             state.clone(),
             sample_rate,
             channels,
-            device_type,
+            device_type.clone(),
             recording_sender,
         );
 
@@ -488,6 +517,10 @@ impl AudioStream {
         Ok(Self {
             device: device.clone(),
             delivery: Some(delivery),
+            source_lease: super::speech_coverage::SourceLease::new(device_type),
+            source_endpoint: None,
+            microphone_binding: None,
+            binding_lease: crate::microphone_gesture::CaptureLease::default(),
             backend: StreamBackend::Pulse {
                 should_finish,
                 worker_error,
@@ -502,18 +535,31 @@ impl AudioStream {
         device: &Device,
         config: &SupportedStreamConfig,
         capture: AudioCapture,
+        binding_token: Arc<AtomicU64>,
+        source_token: Arc<AtomicU64>,
+        source:DeviceType,
+        authority:Option<super::speech_coverage::Authority>,
     ) -> Result<Stream> {
         let config_copy = config.clone();
 
         let stream = match config.sample_format() {
             cpal::SampleFormat::F32 => {
                 let capture_clone = capture.clone();
+                let binding_token = binding_token.clone();
+                let source_token=source_token.clone();
+                let error_token=source_token.clone();
+                let error_source=source.clone();
+                let authority=authority.clone();
+                let mut clock=super::speech_coverage::SampleClock::default();
                 device.build_input_stream(
                     &config_copy.into(),
-                    move |data: &[f32], _: &cpal::InputCallbackInfo| {
+                    move |data: &[f32], info: &cpal::InputCallbackInfo| {
+                        capture.observe_source(data,info,&mut clock,&source_token,authority.clone());
                         capture.process_audio_data(data);
                     },
                     move |err| {
+                        super::speech_coverage::invalidate(&error_source,&error_token);
+                        crate::microphone_gesture::capture_callback_error(&binding_token);
                         capture_clone.handle_stream_error(err);
                     },
                     None,
@@ -521,15 +567,24 @@ impl AudioStream {
             }
             cpal::SampleFormat::I16 => {
                 let capture_clone = capture.clone();
+                let binding_token = binding_token.clone();
+                let source_token=source_token.clone();
+                let error_token=source_token.clone();
+                let error_source=source.clone();
+                let authority=authority.clone();
+                let mut clock=super::speech_coverage::SampleClock::default();
                 device.build_input_stream(
                     &config_copy.into(),
-                    move |data: &[i16], _: &cpal::InputCallbackInfo| {
+                    move |data: &[i16], info: &cpal::InputCallbackInfo| {
                         let f32_data: Vec<f32> = data.iter()
                             .map(|&sample| sample as f32 / i16::MAX as f32)
                             .collect();
+                        capture.observe_source(&f32_data,info,&mut clock,&source_token,authority.clone());
                         capture.process_audio_data(&f32_data);
                     },
                     move |err| {
+                        super::speech_coverage::invalidate(&error_source,&error_token);
+                        crate::microphone_gesture::capture_callback_error(&binding_token);
                         capture_clone.handle_stream_error(err);
                     },
                     None,
@@ -537,15 +592,24 @@ impl AudioStream {
             }
             cpal::SampleFormat::I32 => {
                 let capture_clone = capture.clone();
+                let binding_token = binding_token.clone();
+                let source_token=source_token.clone();
+                let error_token=source_token.clone();
+                let error_source=source.clone();
+                let authority=authority.clone();
+                let mut clock=super::speech_coverage::SampleClock::default();
                 device.build_input_stream(
                     &config_copy.into(),
-                    move |data: &[i32], _: &cpal::InputCallbackInfo| {
+                    move |data: &[i32], info: &cpal::InputCallbackInfo| {
                         let f32_data: Vec<f32> = data.iter()
                             .map(|&sample| sample as f32 / i32::MAX as f32)
                             .collect();
+                        capture.observe_source(&f32_data,info,&mut clock,&source_token,authority.clone());
                         capture.process_audio_data(&f32_data);
                     },
                     move |err| {
+                        super::speech_coverage::invalidate(&error_source,&error_token);
+                        crate::microphone_gesture::capture_callback_error(&binding_token);
                         capture_clone.handle_stream_error(err);
                     },
                     None,
@@ -553,15 +617,24 @@ impl AudioStream {
             }
             cpal::SampleFormat::I8 => {
                 let capture_clone = capture.clone();
+                let binding_token = binding_token.clone();
+                let source_token=source_token.clone();
+                let error_token=source_token.clone();
+                let error_source=source.clone();
+                let authority=authority.clone();
+                let mut clock=super::speech_coverage::SampleClock::default();
                 device.build_input_stream(
                     &config_copy.into(),
-                    move |data: &[i8], _: &cpal::InputCallbackInfo| {
+                    move |data: &[i8], info: &cpal::InputCallbackInfo| {
                         let f32_data: Vec<f32> = data.iter()
                             .map(|&sample| sample as f32 / i8::MAX as f32)
                             .collect();
+                        capture.observe_source(&f32_data,info,&mut clock,&source_token,authority.clone());
                         capture.process_audio_data(&f32_data);
                     },
                     move |err| {
+                        super::speech_coverage::invalidate(&error_source,&error_token);
+                        crate::microphone_gesture::capture_callback_error(&binding_token);
                         capture_clone.handle_stream_error(err);
                     },
                     None,
@@ -609,6 +682,17 @@ impl AudioStream {
         &self.device
     }
 
+    fn activate_microphone_binding(&mut self) {
+        self.source_lease.activate(self.source_endpoint.clone());
+        if let Some(binding) = self.microphone_binding.clone() {
+            self.binding_lease.activate(binding);
+        }
+    }
+    fn deactivate_microphone_binding(&mut self) {
+        self.source_lease.clear();
+        self.binding_lease.clear();
+    }
+
     /// Signal the capture thread to stop, without waiting for it to exit.
     ///
     /// Used by Drop and aborted startup, which must not preserve queued capture. Every
@@ -626,10 +710,26 @@ impl AudioStream {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    async fn join_pulse_worker(&mut self) -> Result<()> {
+        if let StreamBackend::Pulse { task, .. } = &mut self.backend {
+            if let Some(handle) = task.as_mut() {
+                let result = handle.await;
+                task.take();
+                result.map_err(|error| anyhow::anyhow!("Audio worker failed: {}", error))?;
+            }
+        }
+        Ok(())
+    }
+
     /// Stop the stream and wait for its capture thread/task to finish.
-    pub async fn stop(self) -> Result<()> {
+    pub async fn stop(mut self) -> Result<()> {
+        self.deactivate_microphone_binding();
         #[cfg(target_os = "linux")]
-        self.request_finish();
+        {
+            self.request_finish();
+            self.join_pulse_worker().await?;
+        }
         info!("Stopping audio stream for device: {}", self.device.name);
 
         match self.backend {
@@ -656,13 +756,7 @@ impl AudioStream {
                 }
             }
             #[cfg(target_os = "linux")]
-            StreamBackend::Pulse { task, worker_error, .. } => {
-                // The nonblocking worker checks this flag between mainloop
-                // iterations. Join it before releasing pipeline resources.
-                info!("Signalling PulseAudio capture thread to stop...");
-                if let Some(task_handle) = task {
-                    task_handle.await.map_err(|e| anyhow::anyhow!("Audio worker failed: {}", e))?;
-                }
+            StreamBackend::Pulse { worker_error, .. } => {
                 if let Some(error) = worker_error.lock().unwrap().as_ref() {
                     return Err(anyhow::anyhow!(error.clone()));
                 }
@@ -725,7 +819,8 @@ impl AudioStreamManager {
         if let Some(mic_device) = microphone_device {
             info!("🎤 Creating microphone stream: {} (always uses CPAL)", mic_device.name);
             match create(mic_device.clone(), self.state.clone(), DeviceType::Microphone).await {
-                Ok(stream) => {
+                Ok(mut stream) => {
+                    stream.activate_microphone_binding();
                     self.state.set_microphone_device(mic_device);
                     self.microphone_stream = Some(stream);
                     info!("✅ Microphone stream created successfully");
@@ -743,7 +838,8 @@ impl AudioStreamManager {
         if let Some(sys_device) = system_device {
             info!("🔊 Creating system audio stream: {} (backend: {:?})", sys_device.name, backend);
             match create(sys_device.clone(), self.state.clone(), DeviceType::System).await {
-                Ok(stream) => {
+                Ok(mut stream) => {
+                    stream.activate_microphone_binding();
                     self.state.set_system_device(sys_device);
                     self.system_stream = Some(stream);
                     info!("✅ System audio stream created with {:?} backend", backend);
@@ -812,6 +908,13 @@ impl AudioStreamManager {
         let mut errors = Vec::new();
 
         // Stop microphone stream
+        #[cfg(target_os = "linux")]
+        if let Some(stream) = self.microphone_stream.as_mut() {
+            if let Err(error) = stream.join_pulse_worker().await {
+                error!("Microphone worker join failed: {}", error);
+                errors.push(error);
+            }
+        }
         if let Some(mic_stream) = self.microphone_stream.take() {
             if let Err(e) = mic_stream.stop().await {
                 error!("Failed to stop microphone stream: {}", e);
@@ -820,6 +923,13 @@ impl AudioStreamManager {
         }
 
         // Stop system stream
+        #[cfg(target_os = "linux")]
+        if let Some(stream) = self.system_stream.as_mut() {
+            if let Err(error) = stream.join_pulse_worker().await {
+                error!("System worker join failed: {}", error);
+                errors.push(error);
+            }
+        }
         if let Some(sys_stream) = self.system_stream.take() {
             if let Err(e) = sys_stream.stop().await {
                 error!("Failed to stop system stream: {}", e);
@@ -839,11 +949,14 @@ impl AudioStreamManager {
     /// running. The caller stops/drops it OUTSIDE any lock — a cpal teardown
     /// of a dead BT device can stall and must not block a held mutex.
     pub fn take_mic_stream(&mut self) -> Option<AudioStream> {
-        self.microphone_stream.take()
+        let mut stream = self.microphone_stream.take();
+        if let Some(stream) = stream.as_mut() { stream.deactivate_microphone_binding(); }
+        stream
     }
 
     /// Set a new microphone stream (used after hot-swap creation).
-    pub fn set_mic_stream(&mut self, stream: AudioStream) {
+    pub fn set_mic_stream(&mut self, mut stream: AudioStream) {
+        stream.activate_microphone_binding();
         self.microphone_stream = Some(stream);
     }
 
@@ -1072,6 +1185,10 @@ pub(super) mod linux_clock_tests {
         AudioStream {
             device: Arc::new(AudioDevice::new(name.into(), super::super::devices::DeviceType::Input)),
             delivery: Some(Arc::new(AtomicBool::new(true))),
+            source_lease: super::super::speech_coverage::SourceLease::new(DeviceType::Microphone),
+            source_endpoint: None,
+            microphone_binding: None,
+            binding_lease: crate::microphone_gesture::CaptureLease::default(),
             backend: StreamBackend::Pulse {
                 should_stop: Arc::new(AtomicBool::new(false)), should_finish: finish,
                 worker_error: Arc::new(std::sync::Mutex::new(None)), task: Some(task),
@@ -1107,8 +1224,12 @@ pub(super) mod linux_clock_tests {
         std::thread::sleep(std::time::Duration::from_millis(10));
         state.resume_recording().unwrap();
         capture.process_audio_data(&[2.0; 11]);
-        let first = receiver.try_recv().unwrap();
-        let second = receiver.try_recv().unwrap();
+        let super::super::recording_state::PipelineInput::Audio(first) = receiver.try_recv().unwrap() else {
+            panic!("Expected the first captured audio chunk");
+        };
+        let super::super::recording_state::PipelineInput::Audio(second) = receiver.try_recv().unwrap() else {
+            panic!("Expected the second captured audio chunk");
+        };
         assert_eq!(first.data.len(), 10);
         assert_eq!(second.data.len(), 11);
         assert!((second.timestamp - first.timestamp - 10.0 / 48000.0).abs() < 1e-9);

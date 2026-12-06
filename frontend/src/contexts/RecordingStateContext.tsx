@@ -1,9 +1,9 @@
 'use client';
 
 import React, { createContext, useContext, useState, useEffect, useRef, useCallback, useMemo } from 'react';
-import { recordingService } from '@/services/recordingService';
-import { toast } from 'sonner';
 import { listen } from '@tauri-apps/api/event';
+import { recordingService, type AutorecordSnapshot } from '@/services/recordingService';
+import { toast } from 'sonner';
 import { resolveDeviceLabel } from '@/lib/audioDevices';
 
 /**
@@ -24,10 +24,12 @@ export enum RecordingStatus {
   PROCESSING_TRANSCRIPTS = 'processing',  // Transcription completion wait
   SAVING = 'saving',                      // Saving to database
   COMPLETED = 'completed',                // Successfully saved
+  CLEANUP_PENDING = 'cleanup_pending',
   ERROR = 'error'                         // Error occurred
 }
 
 interface RecordingState {
+  endPrompt?: AutorecordSnapshot["end_prompt"];
   isRecording: boolean;           // Is a recording session active
   isPaused: boolean;              // Is the recording paused
   isActive: boolean;              // Is actively recording (recording && !paused)
@@ -71,6 +73,34 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
     statusMessage: undefined,       // NEW: No message initially
   });
 
+  const activeNativeSessionRef = useRef<string | null>(null);
+  const nativeSequenceRef = useRef<{ runtime: string; sequence: bigint } | null>(null);
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    const apply = (snapshot: AutorecordSnapshot) => {
+      if (disposed || !/^\d+$/.test(snapshot.sequence)) return;
+      const clock = nativeSequenceRef.current;
+      if (clock?.runtime === snapshot.runtime_id && BigInt(snapshot.sequence) <= clock.sequence) return;
+      nativeSequenceRef.current = { runtime: snapshot.runtime_id, sequence: BigInt(snapshot.sequence) };
+      setState(prev => ({ ...prev, endPrompt: snapshot.phase === "recording" ? snapshot.end_prompt : null }));
+      if (snapshot.phase === 'discarding' || snapshot.phase === 'cleanup_pending') {
+        setState(prev => ({ ...prev, status: RecordingStatus.CLEANUP_PENDING,
+          statusMessage: 'Cancelling recording. Cleanup must finish before another recording can start.',
+          isRecording: false, isPaused: false, isActive: false }));
+      } else if (snapshot.phase === 'idle' && snapshot.last_outcome?.outcome === 'discarded' && (!activeNativeSessionRef.current || activeNativeSessionRef.current === snapshot.last_outcome.session.session_id)) {
+        activeNativeSessionRef.current = null;
+        setState(prev => ({ ...prev, status: RecordingStatus.IDLE, statusMessage: undefined,
+          isRecording: false, isPaused: false, isActive: false, recordingDuration: null, activeDuration: null }));
+      }
+    };
+    const reconcile = () => { void recordingService.snapshot().then(apply).catch(() => {}); };
+    void listen<AutorecordSnapshot>('autorecord_event_v1', () => reconcile())
+      .then(stop => { if (disposed) stop(); else { unlisten = stop; reconcile(); } })
+      .catch(error => console.error('Cleanup state listener unavailable:', error));
+    return () => { disposed = true; unlisten?.(); };
+  }, []);
+
   const pollingIntervalRef = useRef<NodeJS.Timeout | null>(null);
 
   // NEW: Status setter with logging
@@ -91,10 +121,15 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
   const syncWithBackend = async () => {
     try {
       const backendState = await recordingService.getRecordingState();
+      const snapshot = backendState.session_metadata;
+      const clock = nativeSequenceRef.current;
+      if (snapshot && clock?.runtime === snapshot.runtime_id && BigInt(snapshot.sequence) < clock.sequence) return;
+      if (snapshot) nativeSequenceRef.current = { runtime: snapshot.runtime_id, sequence: BigInt(snapshot.sequence) };
 
       setState(prev => ({
         ...prev,
-        isRecording: backendState.is_recording,
+        endPrompt: snapshot?.phase === "recording" ? snapshot.end_prompt : null,
+        isRecording: backendState.session_metadata?.terminal_intent?.kind === 'discard' ? false : backendState.is_recording,
         isPaused: backendState.is_paused,
         isActive: backendState.is_active,
         recordingDuration: backendState.recording_duration,
@@ -136,12 +171,25 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
    */
   useEffect(() => {
     console.log('[RecordingStateContext] Setting up event listeners');
+    let disposed = false;
     const unsubscribers: (() => void)[] = [];
 
     const setupListeners = async () => {
       try {
         // Recording started
-        const unlistenStarted = await recordingService.onRecordingStarted(() => {
+        const unlistenStarted = await recordingService.onRecordingStarted(async (started) => {
+          const snapshot = await recordingService.snapshot().catch(error => {
+            console.error('Recording start reconciliation failed:', error);
+            return recordingService.getRecordingState().then(value => value.session_metadata ?? null).catch(() => null);
+          });
+          if (disposed || !snapshot) return;
+          if (snapshot.version === 1 && (!snapshot.session || snapshot.phase !== 'recording' ||
+              started?.session && (started.session.session_id !== snapshot.session.session_id ||
+                started.session.generation !== snapshot.session.generation))) return;
+          const clock = nativeSequenceRef.current;
+          if (clock?.runtime === snapshot.runtime_id && BigInt(snapshot.sequence) < clock.sequence) return;
+          nativeSequenceRef.current = { runtime: snapshot.runtime_id, sequence: BigInt(snapshot.sequence) };
+          activeNativeSessionRef.current = snapshot.session?.session_id ?? started?.session?.session_id ?? null;
           console.log('[RecordingStateContext] Recording started event');
           setState(prev => ({
             ...prev,
@@ -232,6 +280,7 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
     setupListeners();
 
     return () => {
+      disposed = true;
       console.log('[RecordingStateContext] Cleaning up event listeners');
       unsubscribers.forEach(unsub => unsub());
       stopPolling();

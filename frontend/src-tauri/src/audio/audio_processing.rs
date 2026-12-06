@@ -183,6 +183,8 @@ impl LoudnessNormalizer {
     ///
     /// Target: -23 LUFS (professional broadcast standard for speech/dialog)
     /// Applies sample-by-sample with 10ms lookahead limiter to prevent clipping
+    pub(crate) fn source_delay_samples(&self) -> usize { self.limiter.lookahead_samples - 1 }
+
     pub fn normalize_loudness(&mut self, samples: &[f32]) -> Vec<f32> {
         if samples.is_empty() {
             return Vec::new();

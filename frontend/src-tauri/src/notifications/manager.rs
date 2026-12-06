@@ -1,5 +1,5 @@
 use crate::notifications::{
-    types::{Notification, NotificationType},
+    types::{Notification, NotificationType, NotificationSubmission},
     settings::{NotificationSettings, ConsentManager},
     system::SystemNotificationHandler,
 };
@@ -79,27 +79,19 @@ impl<R: Runtime> NotificationManager<R> {
 
     /// Show a notification if all conditions are met
     pub async fn show_notification(&self, notification: Notification) -> Result<()> {
-        // Ensure system is initialized
+        match self.submit_notification(notification).await {
+            NotificationSubmission::Failed { reason } => Err(anyhow::anyhow!(reason)),
+            _ => Ok(()),
+        }
+    }
+
+    pub async fn submit_notification(&self, mut notification: Notification) -> NotificationSubmission {
         if !*self.initialized.read().await {
-            self.initialize().await?;
+            if let Err(error) = self.initialize().await { return NotificationSubmission::Failed { reason: error.to_string() }; }
         }
-
-        // Check if we should show notifications
-        if !self.should_show_notification(&notification).await {
-            log_info!(
-                "Notification skipped; type={}, enabled=false",
-                notification.notification_type.log_label()
-            );
-            return Ok(());
-        }
-
-        log_info!(
-            "Notification showing; type={}, enabled=true",
-            notification.notification_type.log_label()
-        );
-
-        // Show the notification
-        self.system_handler.show_notification(notification).await
+        let allowed = self.should_show_notification(&notification).await;
+        notification.sound &= self.settings.read().await.notification_sound;
+        submit_with_transport(allowed, self.system_handler.show_notification(notification)).await
     }
 
     /// Show a recording started notification
@@ -117,12 +109,17 @@ impl<R: Runtime> NotificationManager<R> {
 
         log_info!("Notification showing; type=recording_started, enabled=true");
         let notification = Notification::recording_started(meeting_name);
+        #[cfg(windows)]
+        let notification = match crate::audio::recording_commands::issue_start_notification_actions(&self.app_handle).await {
+            Ok((nonce, discard, tag, _)) => Notification::automatic_started_with_discard(&nonce, discard.as_deref(), &tag),
+            Err(_) => notification,
+        };
         self.show_notification(notification).await
     }
 
     /// Show a recording stopped notification
     pub async fn show_recording_stopped(&self) -> Result<()> {
-        let settings = self.settings.read().await;
+        let settings = self.settings.read().await.clone();
         if !settings.notification_preferences.show_recording_stopped {
             return Ok(());
         }
@@ -133,7 +130,7 @@ impl<R: Runtime> NotificationManager<R> {
 
     /// Show a recording paused notification
     pub async fn show_recording_paused(&self) -> Result<()> {
-        let settings = self.settings.read().await;
+        let settings = self.settings.read().await.clone();
         if !settings.notification_preferences.show_recording_paused {
             return Ok(());
         }
@@ -144,7 +141,7 @@ impl<R: Runtime> NotificationManager<R> {
 
     /// Show a recording resumed notification
     pub async fn show_recording_resumed(&self) -> Result<()> {
-        let settings = self.settings.read().await;
+        let settings = self.settings.read().await.clone();
         if !settings.notification_preferences.show_recording_resumed {
             return Ok(());
         }
@@ -155,7 +152,7 @@ impl<R: Runtime> NotificationManager<R> {
 
     /// Show a transcription complete notification
     pub async fn show_transcription_complete(&self, file_path: Option<String>) -> Result<()> {
-        let settings = self.settings.read().await;
+        let settings = self.settings.read().await.clone();
         if !settings.notification_preferences.show_transcription_complete {
             return Ok(());
         }
@@ -166,7 +163,7 @@ impl<R: Runtime> NotificationManager<R> {
 
     /// Show a meeting reminder notification
     pub async fn show_meeting_reminder(&self, minutes_until: u64, meeting_title: Option<String>) -> Result<()> {
-        let settings = self.settings.read().await;
+        let settings = self.settings.read().await.clone();
         if !settings.notification_preferences.show_meeting_reminders {
             return Ok(());
         }
@@ -182,7 +179,7 @@ impl<R: Runtime> NotificationManager<R> {
 
     /// Show a system error notification
     pub async fn show_system_error(&self, error: String) -> Result<()> {
-        let settings = self.settings.read().await;
+        let settings = self.settings.read().await.clone();
         if !settings.notification_preferences.show_system_errors {
             return Ok(());
         }
@@ -224,24 +221,24 @@ impl<R: Runtime> NotificationManager<R> {
     }
 
     /// Check if Do Not Disturb is active (system or manual)
-    pub async fn is_dnd_active(&self) -> bool {
-        let settings = self.settings.read().await;
+    pub async fn is_dnd_active(&self) -> Option<bool> {
+        let settings = self.settings.read().await.clone();
 
         // Check manual DND first
         if settings.manual_dnd_mode {
-            return true;
+            return Some(true);
         }
 
         // Check system DND if user wants to respect it
         if settings.respect_do_not_disturb {
             self.system_handler.is_dnd_active().await
         } else {
-            false
+            Some(false)
         }
     }
 
     /// Get system DND status
-    pub async fn get_system_dnd_status(&self) -> bool {
+    pub async fn get_system_dnd_status(&self) -> Option<bool> {
         self.system_handler.get_system_dnd_status().await
     }
 
@@ -283,15 +280,17 @@ impl<R: Runtime> NotificationManager<R> {
 
     /// Check if we should show a specific notification based on settings
     async fn should_show_notification(&self, notification: &Notification) -> bool {
-        let settings = self.settings.read().await;
+        let settings = self.settings.read().await.clone();
 
         // Check basic consent and permissions
         if !settings.consent_given || !settings.system_permission_granted {
             return false;
         }
 
+        if !recording_group_enabled(&settings, &notification.notification_type) { return false; }
+
         // Check DND status
-        if self.is_dnd_active().await {
+        if self.is_dnd_active().await == Some(true) {
             // Only show critical notifications when DND is active
             match notification.priority {
                 crate::notifications::types::NotificationPriority::Critical => {},
@@ -324,7 +323,7 @@ impl<R: Runtime> NotificationManager<R> {
 
     /// Get notification statistics (for analytics/debugging)
     pub async fn get_stats(&self) -> NotificationStats {
-        let settings = self.settings.read().await;
+        let settings = self.settings.read().await.clone();
 
         NotificationStats {
             consent_given: settings.consent_given,
@@ -343,7 +342,44 @@ pub struct NotificationStats {
     pub consent_given: bool,
     pub system_permission_granted: bool,
     pub manual_dnd_active: bool,
-    pub system_dnd_active: bool,
+    pub system_dnd_active: Option<bool>,
     pub recording_notifications_enabled: bool,
     pub meeting_reminders_enabled: bool,
+}
+async fn submit_with_transport(
+    allowed: bool,
+    transport: impl std::future::Future<Output = Result<()>>,
+) -> NotificationSubmission {
+    if !allowed { return NotificationSubmission::Skipped { reason: "notification_settings".into() }; }
+    match transport.await {
+        Ok(()) => NotificationSubmission::submitted(),
+        Err(error) => NotificationSubmission::Failed { reason: error.to_string() },
+    }
+}
+fn recording_group_enabled(settings: &NotificationSettings, kind: &NotificationType) -> bool {
+    settings.recording_notifications || !matches!(kind,
+        NotificationType::RecordingStarted | NotificationType::RecordingStopped |
+        NotificationType::RecordingPaused | NotificationType::RecordingResumed)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn submission_is_truthful_and_skipped_transport_is_never_polled() {
+        assert_eq!(submit_with_transport(false, async { panic!("skipped transport was called") }).await,
+            NotificationSubmission::Skipped { reason: "notification_settings".into() });
+        assert_eq!(submit_with_transport(true, async { Ok(()) }).await,
+            NotificationSubmission::Submitted { visibility: "unknown".into() });
+        assert_eq!(submit_with_transport(true, async { Err(anyhow::anyhow!("synthetic submission failure")) }).await,
+            NotificationSubmission::Failed { reason: "synthetic submission failure".into() });
+    }
+    #[test]
+    fn overall_recording_flag_applies_to_all_recording_templates() {
+        let mut settings = NotificationSettings::default(); settings.recording_notifications = false;
+        for kind in [NotificationType::RecordingStarted, NotificationType::RecordingStopped, NotificationType::RecordingPaused, NotificationType::RecordingResumed] {
+            assert!(!recording_group_enabled(&settings, &kind));
+        }
+        assert!(recording_group_enabled(&settings, &NotificationType::SystemError("synthetic".into())));
+        assert!(recording_group_enabled(&settings, &NotificationType::Test));
+    }
 }

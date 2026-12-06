@@ -62,6 +62,11 @@ pub struct AudioDevice {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     pub is_default: bool,
+    // Runtime-only pin: names in old stores remain compatible.
+    #[serde(skip)]
+    pub endpoint_id: Option<String>,
+    #[serde(skip)]
+    pub identity_ambiguous: bool,
 }
 
 impl PartialEq for AudioDevice {
@@ -86,6 +91,8 @@ impl AudioDevice {
             device_type,
             label: None,
             is_default: false,
+            endpoint_id: None,
+            identity_ambiguous: false,
         }
     }
 
@@ -281,5 +288,28 @@ mod tests {
         assert_eq!(odd.name, "Weird Mic (input)");
         assert_eq!(odd.device_type, DeviceType::Output);
         assert!(device_from_id("  ", DeviceType::Input).is_err());
+    }
+}
+
+/// Legacy selections carry names. Only an exact unique name establishes identity.
+pub(crate) fn unique_device_name_index(names: &[Option<String>], requested: &str) -> Result<Option<usize>, ()> {
+    let mut found = None;
+    for (index, name) in names.iter().enumerate() {
+        if name.as_deref() == Some(requested) {
+            if found.is_some() { return Err(()); }
+            found = Some(index);
+        }
+    }
+    Ok(found)
+}
+#[cfg(test)]
+mod microphone_gesture_resolver_tests {
+    use super::*;
+    #[test] fn exact_unique_identity_is_independent_of_enumeration_order_and_substrings() {
+        let names = vec![Some("Mic Extended".into()), Some("Mic".into()), None];
+        assert_eq!(unique_device_name_index(&names, "Mic"), Ok(Some(1)));
+        assert_eq!(unique_device_name_index(&names, "Mi"), Ok(None));
+        assert_eq!(unique_device_name_index(&[Some("Mic".into()), Some("Mic Extended".into())], "Mic"), Ok(Some(0)));
+        assert_eq!(unique_device_name_index(&[Some("Mic".into()), Some("Mic".into())], "Mic"), Err(()));
     }
 }

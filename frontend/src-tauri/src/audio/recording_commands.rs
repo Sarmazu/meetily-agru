@@ -13,6 +13,7 @@ use std::sync::{
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tokio::task::JoinHandle;
 
+use super::device_monitor::{DeviceEvent, DeviceMonitorType};
 use super::{
     recording_manager::RecordingStartError,
     device_from_id,
@@ -21,7 +22,6 @@ use super::{
     default_output_device,  // Get default system audio
     RecordingManager,
 };
-use super::device_monitor::{DeviceEvent, DeviceMonitorType};
 #[cfg(target_os = "linux")]
 use super::capture::pulse_enumerator::PulseListError;
 #[cfg(target_os = "linux")]
@@ -32,10 +32,7 @@ use super::stream::LinuxStreamKind;
 use super::devices::discovery::linux_device_query;
 
 // Import transcription modules
-use super::transcription::{
-    self,
-    reset_speech_detected_flag,
-};
+use super::transcription::{self, reset_speech_detected_flag};
 
 // Re-export TranscriptUpdate for backward compatibility
 pub use super::transcription::TranscriptUpdate;
@@ -44,7 +41,382 @@ pub use super::transcription::TranscriptUpdate;
 // GLOBAL STATE
 // ============================================================================
 
+// The lifecycle metadata and reservation outlive manager.take() during Stop.
+static SESSION: std::sync::LazyLock<Mutex<super::recording_session::Lifecycle>> =
+    std::sync::LazyLock::new(|| Mutex::new(super::recording_session::Lifecycle::new()));
+
+#[cfg(test)]
+static SAVED_NOTIFICATION_OBSERVER: Mutex<Option<Arc<dyn Fn(crate::notifications::types::Notification) + Send + Sync>>> = Mutex::new(None);
+
+struct StartReservation(Option<super::recording_session::SessionRef>);
+impl StartReservation {
+    fn new(route: super::recording_session::StartRoute) -> Result<Self, String> {
+        // Existing manually seeded test/legacy managers also occupy the slot.
+        if IS_RECORDING.load(Ordering::SeqCst) {
+            return Err("Recording already in progress".into());
+        }
+        Self::new_checked(route, |_| Ok(()))
+    }
+    fn new_checked(route: super::recording_session::StartRoute, check: impl FnOnce(&super::recording_session::Snapshot) -> Result<(), String>) -> Result<Self, String> {
+        let mut lifecycle = SESSION.lock().unwrap();
+        if IS_RECORDING.load(Ordering::SeqCst) { return Err("Recording already in progress".into()); }
+        check(&lifecycle.snapshot())?;
+        lifecycle.reserve(route)
+            .map(|r| Self(Some(r)))
+            .map_err(|_| "Recording already in progress".into())
+    }
+    fn confirm(&mut self) {
+        if let Some(reference) = self.0.take() {
+            SESSION.lock().unwrap().confirm(&reference);
+        }
+    }
+}
+impl Drop for StartReservation {
+    fn drop(&mut self) {
+        if let Some(reference) = &self.0 {
+            SESSION.lock().unwrap().finish(reference);
+        }
+    }
+}
+
+type SpeechEmitter = Box<dyn Fn(super::recording_session::Snapshot)+Send+Sync>;
+static SPEECH_EMITTER: std::sync::LazyLock<Mutex<Option<SpeechEmitter>>> = std::sync::LazyLock::new(||Mutex::new(None));
+fn install_speech_emitter<R:Runtime>(app:&AppHandle<R>){
+    let app=app.clone();*SPEECH_EMITTER.lock().unwrap()=Some(Box::new(move |snapshot|{
+        let mut envelope=serde_json::to_value(&snapshot).unwrap_or_default();
+        if let Some(observation)=snapshot.observation {
+            envelope["kind"]=serde_json::json!("observation");envelope["payload"]=observation;
+        }
+        let _=app.emit("autorecord_event_v1",envelope);
+    }));
+}
+fn emit_speech(snapshot:Option<super::recording_session::Snapshot>){
+    if let Some(snapshot)=snapshot {if let Some(emit)=SPEECH_EMITTER.lock().unwrap().as_ref(){emit(snapshot);}}
+}
+pub(crate) fn speech_authority()->Option<super::speech_coverage::Authority>{SESSION.lock().unwrap().speech_authority()}
+pub(crate) fn speech_authority_valid(a:&super::speech_coverage::Authority)->bool{SESSION.lock().unwrap().speech_valid(a)}
+pub(crate) fn speech_reset(a:Option<&super::speech_coverage::Authority>,reason:&str){
+    let snapshot=a.and_then(|a|SESSION.lock().unwrap().speech_reset(a,reason));emit_speech(snapshot);
+}
+pub(crate) fn speech_binding(source:&super::recording_state::DeviceType,generation:u64,endpoint_id:Option<String>){
+    let snapshot=SESSION.lock().unwrap().speech_binding(source,generation,endpoint_id);emit_speech(Some(snapshot));
+}
+pub(crate) fn speech_observe(a:&super::speech_coverage::Authority,source:&super::recording_state::DeviceType,generation:u64,sequence:u64,from:u64,to:u64,decision:super::speech_coverage::Decision){
+    let snapshot=SESSION.lock().unwrap().speech_observe(a,source,generation,sequence,from,to,decision);emit_speech(snapshot);
+}
+pub(crate) fn speech_tick(a:Option<&super::speech_coverage::Authority>){
+    let snapshot=a.and_then(|a|SESSION.lock().unwrap().speech_tick(a));emit_speech(snapshot);
+}
+
+/// Atomic notification authority boundary; callbacks never obtain recording ownership.
+pub fn activate_notification_action(nonce: &str) -> Result<Option<String>, String> {
+    SESSION.lock().unwrap().activate_notification(nonce)
+}
+pub fn issue_start_notification_action() -> Result<(String, String, u64), String> {
+    SESSION.lock().unwrap().issue_start_prompt()
+}
+pub fn expire_notification_actions() -> Vec<String> {
+    SESSION.lock().unwrap().expire_notification_actions()
+}
+
+#[tauri::command]
+pub async fn autorecord_end_action_v1<R:Runtime>(app:AppHandle<R>,nonce:String)->Result<(),String>{
+    crate::notifications::activation::receive(&app,&format!("meetily:action:{nonce}"))
+}
+pub(crate) fn end_mute_observe(endpoint:Option<&str>,event:&crate::microphone_gesture::MuteEvent){
+    SESSION.lock().unwrap().mute_observe(endpoint,event);
+}
+pub(crate) fn end_mute_reset(){SESSION.lock().unwrap().mute_reset();}
+pub(crate) async fn dispatch_end_policy<R:Runtime>(app:&AppHandle<R>){let _=dispatch_end_policy_with_clock(app,None).await;}
+async fn dispatch_end_policy_with_clock<R:Runtime>(app:&AppHandle<R>,clock:Option<u64>)->Option<tauri::async_runtime::JoinHandle<()>>{
+    let effect={let mut l=SESSION.lock().unwrap();match clock {Some(now)=>l.end_effect_at(now),None=>l.end_effect()}};
+    let retired=expire_notification_actions();
+    if !retired.is_empty(){tauri::async_runtime::spawn(async move {
+        for tag in retired {
+            #[cfg(windows)]
+            let _=crate::notifications::windows::remove(&tag);
+            #[cfg(not(windows))]
+            let _=tag;
+        }
+    });}
+    match effect {
+        Some(super::recording_session::EndEffect::Prompt{continue_nonce,stop_nonce,tag})=>{
+            let snapshot=SESSION.lock().unwrap().snapshot();let _=app.emit("autorecord_event_v1",snapshot);
+            let app=app.clone();
+            return Some(tauri::async_runtime::spawn(async move {
+            if let Some(state)=app.try_state::<crate::notifications::commands::NotificationManagerState<R>>() {
+                let manager=state.read().await;
+                if let Some(manager)=manager.as_ref(){
+                    let current=SESSION.lock().unwrap().snapshot().end_prompt.as_ref().is_some_and(|p|p["tag"].as_str()==Some(&tag));
+                    if current {
+                        let _=manager.submit_notification(crate::notifications::types::Notification::end_suggestion_actions(&continue_nonce,&stop_nonce,&tag)).await;
+                        let still_current=SESSION.lock().unwrap().snapshot().end_prompt.as_ref().is_some_and(|p|p["tag"].as_str()==Some(&tag));
+                        if !still_current {
+                            #[cfg(windows)]
+                            let _=crate::notifications::windows::remove(&tag);
+                        }
+                    }
+                }
+            }
+            }));
+        },
+        Some(super::recording_session::EndEffect::Stop{expected,attempt_id})=>{
+            let app=app.clone();
+            return Some(tauri::async_runtime::spawn(async move {
+                let path=match app.path().app_data_dir(){Ok(p)=>p.join(format!("recording-{}.wav",expected.session.session_id)),Err(error)=>{
+                    log::warn!("End recording save path unavailable: {}",error);
+                    SESSION.lock().unwrap().end_dispatch_failed(&expected,&attempt_id);return;
+                }};
+                let checked=expected.clone();let failed_expected=expected.clone();let failed_attempt=attempt_id.clone();
+                let result=stop_recording_expected_checked(app.clone(),RecordingArgs{save_path:path.to_string_lossy().into_owned()},std::time::Duration::from_secs(600),Some(expected),move||{let mut l=SESSION.lock().unwrap();match clock{Some(now)=>l.claim_end_stop_at(&checked,&attempt_id,now),None=>l.claim_end_stop(&checked,&attempt_id)}}).await;
+                if result.is_ok(){let _=app.emit("recording-stop-complete",true);}
+                else {SESSION.lock().unwrap().end_dispatch_failed(&failed_expected,&failed_attempt);}
+            }));
+        },None=>(),
+    }
+    None
+}
+
+pub(crate) fn gesture_observation_snapshot() -> super::recording_session::Snapshot {
+    SESSION.lock().unwrap().observe_microphone()
+}
+pub(crate) fn gesture_binding_snapshot(binding: serde_json::Value) -> super::recording_session::Snapshot {
+    SESSION.lock().unwrap().set_microphone_binding(binding)
+}
+
+#[tauri::command]
+pub async fn autorecord_snapshot_v1() -> super::recording_session::Snapshot {
+    recording_snapshot()
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn recording_snapshot() -> super::recording_session::Snapshot {
+    SESSION.lock().unwrap().snapshot()
+}
+
+#[tauri::command]
+pub async fn autorecord_ack_v1<R: Runtime>(app: AppHandle<R>, ack: super::recording_session::Ack) -> Result<(), String> {
+    if ack.layer == "indexeddb_recovery" {
+        let _guard = DISCARD_COORDINATOR.lock().await;
+        SESSION.lock().unwrap().validate_ack(&ack)?;
+        // Repeated completed cleanup ack is harmless even after a new Start.
+        if SESSION.lock().unwrap().snapshot().last_outcome.as_ref().is_some_and(|o|
+            o.outcome == "discarded" && o.session == ack.session && o.operation_id.as_deref() == Some(&ack.operation_id)) { return Ok(()); }
+        if ack.meeting_id.is_some() { return Err("invalid_cleanup_meeting_id".into()); }
+        if ack.outcome == "retryable_failure" {
+            SESSION.lock().unwrap().retry();
+        } else {
+            let state = app.try_state::<crate::state::AppState>().ok_or("database_not_ready")?;
+            use crate::database::repositories::recording_discard::RecordingDiscardRepository as Repo;
+            Repo::proof(state.db_manager.pool(), &ack.operation_id, "indexeddb_recovery").await?;
+            // A frontend ack cannot substitute for missing native/DB proofs.
+            if Repo::complete(state.db_manager.pool(), &ack.operation_id).await? {
+                SESSION.lock().unwrap().terminal(&ack.session, "discarded");
+            } else {
+                let intents = Repo::pending(state.db_manager.pool()).await?;
+                if let Some(intent) = intents.iter().find(|i| i.operation_id == ack.operation_id) { restore_discard(intent)?; }
+            }
+        }
+        let _ = app.emit("autorecord_event_v1", SESSION.lock().unwrap().snapshot());
+        return Ok(());
+    }
+    SESSION.lock().unwrap().validate_ack(&ack)?;
+    if ack.outcome == "complete" {
+        let meeting_id = ack.meeting_id.as_deref().ok_or("missing_meeting_id")?;
+        let state = app.try_state::<crate::state::AppState>().ok_or("database_not_ready")?;
+        if !crate::database::repositories::transcript::TranscriptsRepository::meeting_matches_session(
+            state.db_manager.pool(), meeting_id, &ack.session.session_id
+        ).await.map_err(|e| e.to_string())? { return Err("unconfirmed_meeting_commit".into()); }
+    }
+    let newly_saved = {
+        let mut lifecycle = SESSION.lock().unwrap();
+        let newly_saved = lifecycle.reference().as_ref() == Some(&ack.session);
+        lifecycle.acknowledge(&ack)?;
+        newly_saved
+    };
+    if newly_saved && ack.outcome == "complete" {
+        if let Some(meeting_id) = &ack.meeting_id {
+            let notification = crate::notifications::types::Notification::meeting_saved(meeting_id);
+            #[cfg(test)]
+            if let Some(observer) = SAVED_NOTIFICATION_OBSERVER.lock().unwrap().as_ref() { observer(notification.clone()); }
+            if let Some(manager_state) = app.try_state::<crate::notifications::commands::NotificationManagerState<R>>() {
+                let manager = manager_state.read().await;
+                if let Some(manager) = manager.as_ref() {
+                    if let crate::notifications::types::NotificationSubmission::Failed { .. } =
+                        manager.submit_notification(notification).await {
+                        // Submission errors may contain OS/path details; do not log
+                        // meeting identifiers, text or raw transport diagnostics.
+                        warn!("Saved notification submission failed (recording remains saved)");
+                    }
+                }
+            }
+        }
+    }
+    let _ = app.emit("autorecord_event_v1", SESSION.lock().unwrap().snapshot());
+    Ok(())
+}
+
+// One coordinator serializes replay, retry, and cleanup acknowledgements. Capture
+// and terminal authority remain in SESSION; this is not a second recorder.
+pub(crate) static DISCARD_COORDINATOR: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static DISCARD_RECONCILED: AtomicBool = AtomicBool::new(false);
+
+pub async fn issue_start_notification_actions<R: Runtime>(app: &AppHandle<R>) -> Result<(String, Option<String>, String, u64), String> {
+    let persistence = if let Some(state) = app.try_state::<crate::state::AppState>() {
+        crate::database::repositories::recording_discard::RecordingDiscardRepository::ready(state.db_manager.pool()).await.is_ok()
+    } else { false };
+    let mut lifecycle = SESSION.lock().unwrap();
+    lifecycle.set_discard_persistence(persistence);
+    lifecycle.issue_start_prompt_with_discard(persistence)
+}
+
+/// Replays durable cleanup before any caller can enumerate normal recovery or
+/// reserve Start. Database absence is an error, never an empty intent list.
+#[tauri::command]
+pub async fn autorecord_reconcile_cleanup_v1<R: Runtime>(app: AppHandle<R>) -> Result<super::recording_session::Snapshot, String> {
+    let _guard = DISCARD_COORDINATOR.lock().await;
+    let state = app.try_state::<crate::state::AppState>().ok_or("database_not_ready")?;
+    let pool = state.db_manager.pool();
+    SESSION.lock().unwrap().set_discard_persistence(true);
+    loop {
+        let intents = crate::database::repositories::recording_discard::RecordingDiscardRepository::pending(pool).await?;
+        let Some(intent) = intents.first() else { break; };
+        let previous = SESSION.lock().unwrap().operation();
+        restore_discard(intent)?;
+        // Retry explicitly after a failed attempt. A remounted frontend still gets
+        // the retained complete payload and can retry IndexedDB independently.
+        if !DISCARD_RECONCILED.load(Ordering::SeqCst) || previous.as_deref() != Some(intent.operation_id.as_str()) {
+            if let Err(error) = execute_discard(&app, pool).await {
+                log::warn!("Recording cleanup remains pending: {}", error);
+            }
+        }
+        let remaining = crate::database::repositories::recording_discard::RecordingDiscardRepository::pending(pool).await?;
+        if remaining.iter().any(|item| item.operation_id == intent.operation_id) { break; }
+        // A completed head may never expose idle while another intent remains.
+    }
+    DISCARD_RECONCILED.store(true, Ordering::SeqCst);
+    Ok(SESSION.lock().unwrap().snapshot())
+}
+fn restore_discard(intent: &crate::database::repositories::recording_discard::DiscardIntent) -> Result<(), String> {
+    let mut acknowledged = vec![];
+    if intent.native_artifacts { acknowledged.push("native_artifacts"); }
+    if intent.meeting_db { acknowledged.push("meeting_db"); }
+    if intent.native_recovery { acknowledged.push("native_recovery"); }
+    if intent.indexeddb_recovery { acknowledged.push("indexeddb_recovery"); }
+    SESSION.lock().unwrap().restore_cleanup(intent.session.clone(), intent.operation_id.clone(), acknowledged)
+}
+
+/// Native activation has already claimed the terminal intent under SESSION.
+/// No paths or session authority are accepted from the notification activation.
+pub async fn dispatch_discard<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
+    let _guard = DISCARD_COORDINATOR.lock().await;
+    let state = app.try_state::<crate::state::AppState>().ok_or("database_not_ready")?;
+    let result = execute_discard(app, state.db_manager.pool()).await;
+    if result.is_err() { SESSION.lock().unwrap().retry(); }
+    let _ = app.emit("autorecord_event_v1", SESSION.lock().unwrap().snapshot());
+    result
+}
+#[tauri::command]
+pub async fn autorecord_retry_cleanup_v1<R: Runtime>(app: AppHandle<R>, expected: super::recording_session::SessionRef, operation_id: String) -> Result<(), String> {
+    let _guard = DISCARD_COORDINATOR.lock().await;
+    {
+        let lifecycle = SESSION.lock().unwrap();
+        if !lifecycle.is_discard() || !lifecycle.matches(&expected) || lifecycle.operation().as_deref() != Some(&operation_id) { return Err("stale_operation".into()); }
+    }
+    let state = app.try_state::<crate::state::AppState>().ok_or("database_not_ready")?;
+    let result = execute_discard(&app, state.db_manager.pool()).await;
+    let _ = app.emit("autorecord_event_v1", SESSION.lock().unwrap().snapshot());
+    result
+}
+#[tauri::command]
+pub async fn autorecord_discarded_sessions_v1<R: Runtime>(app: AppHandle<R>) -> Result<Vec<String>, String> {
+    // This also establishes the boot ordering before normal frontend recovery.
+    autorecord_reconcile_cleanup_v1(app.clone()).await?;
+    let state = app.try_state::<crate::state::AppState>().ok_or("database_not_ready")?;
+    crate::database::repositories::recording_discard::RecordingDiscardRepository::tombstones(state.db_manager.pool()).await
+}
+async fn execute_discard<R: Runtime>(app: &AppHandle<R>, pool: &sqlx::SqlitePool) -> Result<(), String> {
+    execute_discard_with_timeout(app, pool, std::time::Duration::from_secs(30)).await
+}
+async fn execute_discard_with_timeout<R: Runtime>(app: &AppHandle<R>, pool: &sqlx::SqlitePool, drain_timeout: std::time::Duration) -> Result<(), String> {
+    use crate::database::repositories::recording_discard::{RecordingDiscardRepository as Repo, DiscardIntent};
+    let (reference, operation) = {
+        let lifecycle = SESSION.lock().unwrap();
+        if !lifecycle.is_discard() { return Ok(()); }
+        (lifecycle.reference().ok_or("missing_discard_session")?, lifecycle.operation().ok_or("missing_discard_operation")?)
+    };
+    let mut pending = Repo::pending(pool).await?;
+    if !pending.iter().any(|i| i.operation_id == operation) {
+        let folder = RECORDING_MANAGER.lock().unwrap().as_ref().and_then(|m| m.get_meeting_folder()).ok_or("missing_cleanup_inventory")?;
+        let inventory = super::recording_discard::Inventory::capture(folder, &reference.session_id)?;
+        let intent = DiscardIntent { session: reference.clone(), operation_id: operation.clone(), inventory,
+            writers_stopped: false, native_artifacts: false, meeting_db: false, native_recovery: false, indexeddb_recovery: false };
+        // The durable commit precedes stopping/deletion. A failed commit keeps
+        // capture inventory, terminal identity and the occupied slot for retry.
+        Repo::insert(pool, &intent).await?;
+        pending.push(intent);
+    }
+    let mut intent = pending.into_iter().find(|i| i.operation_id == operation).ok_or("missing_discard_intent")?;
+    restore_discard(&intent)?;
+    if !intent.writers_stopped {
+        if SESSION.lock().unwrap().discard_writer_unproven() { return Err("transcription_writer_unproven_until_restart".into()); }
+        let _engine = super::common::acquire_engine_lifecycle_lock().await;
+        let _stopping = StoppingGuard::new()?;
+        let manager = RECORDING_MANAGER.lock().unwrap().take();
+        if let Some(mut manager) = manager {
+            if let Err(error) = manager.stop_for_discard(drain_timeout).await {
+                *RECORDING_MANAGER.lock().unwrap() = Some(manager);
+                return Err(error);
+            }
+            *RECORDING_MANAGER.lock().unwrap() = Some(manager);
+        }
+        let worker = TRANSCRIPTION_TASK.lock().unwrap().take();
+        if let Some(mut worker) = worker {
+            match tokio::time::timeout(drain_timeout, &mut worker).await {
+                Ok(Ok(_)) => {}, // Normal return joins every child, including transcription errors.
+                Ok(Err(_)) => {
+                    // Outer cancellation/panic can detach children. No handle on
+                    // retry is not a drain proof; only a new process can clear it.
+                    SESSION.lock().unwrap().mark_discard_writer_unproven();
+                    return Err("transcription_writer_unproven_until_restart".into());
+                }
+                Err(_) => { *TRANSCRIPTION_TASK.lock().unwrap() = Some(worker); return Err("transcription_writer_pending".into()); }
+            }
+        }
+        // A restart has no live writers from the previous process. If a manager
+        // exists, both pipeline/accumulation and transcription joined above.
+        Repo::proof(pool, &operation, "writers_stopped").await?;
+        intent.writers_stopped = true;
+    }
+    IS_RECORDING.store(false, Ordering::SeqCst);
+    RECORDING_MANAGER.lock().unwrap().take();
+    RECORDING_ENGINE.lock().unwrap().take();
+    if !intent.native_artifacts {
+        intent.inventory.remove_payload(&reference.session_id)?;
+        Repo::proof(pool, &operation, "native_artifacts").await?;
+        intent.native_artifacts = true;
+    }
+    if !intent.meeting_db {
+        Repo::delete_meeting(pool, &reference.session_id).await?;
+        Repo::proof(pool, &operation, "meeting_db").await?;
+        intent.meeting_db = true;
+    }
+    if !intent.native_recovery {
+        intent.inventory.remove_recovery(&reference.session_id)?;
+        Repo::proof(pool, &operation, "native_recovery").await?;
+        intent.native_recovery = true;
+    }
+    restore_discard(&intent)?;
+    if Repo::complete(pool, &operation).await? {
+        SESSION.lock().unwrap().terminal(&reference, "discarded");
+    }
+    if !cfg!(test) { crate::tray::update_tray_menu(app); }
+    Ok(())
+}
+
 // Simple recording state tracking
+static RECORDING_ENGINE: Mutex<Option<transcription::TranscriptionEngine>> = Mutex::new(None);
+
 static IS_RECORDING: AtomicBool = AtomicBool::new(false);
 
 #[cfg(target_os = "linux")]
@@ -76,6 +448,7 @@ fn recording_live() -> bool {
 /// outside any held lock; keep it that way.
 fn session_live(s: &Arc<super::RecordingState>) -> bool {
     recording_live()
+        && s.is_recording()
         && RECORDING_MANAGER
             .lock()
             .unwrap()
@@ -94,6 +467,15 @@ pub enum StopOutcome {
 // Only the admitted owner clears the flag, including on error or task cancellation.
 #[derive(Debug)]
 struct StoppingGuard<'a>(&'a AtomicBool);
+impl StoppingGuard<'static> {
+    fn new() -> Result<Self, String> {
+        IS_RECORDING_STOPPING
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .map_err(|_| "Recording stop already in progress".to_string())?;
+        Ok(Self(&IS_RECORDING_STOPPING))
+    }
+}
+
 impl Drop for StoppingGuard<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::SeqCst);
@@ -121,6 +503,25 @@ fn take_for_stop<'a, T>(
     Ok(Ok((manager, guard)))
 }
 
+// Retry/panic keeps identity reserved; a completed native tail releases only its own ref.
+// A successful native save keeps the reservation until a proven DB acknowledgement.
+struct SessionStop {
+    reference: Option<super::recording_session::SessionRef>,
+    terminal: bool,
+}
+impl Drop for SessionStop {
+    fn drop(&mut self) {
+        let mut lifecycle = SESSION.lock().unwrap();
+        if let Some(reference) = &self.reference {
+            if self.terminal {
+                lifecycle.terminal(reference, "failed_terminal");
+            } else if lifecycle.matches(reference) {
+                lifecycle.retry();
+            }
+        }
+    }
+}
+
 /// Shared start-path finalize. Both start commands MUST call this so a new
 /// start path can't silently ship with a per-session flag left unreset (e.g.
 /// the mic-recovery budget already exhausted).
@@ -133,13 +534,11 @@ fn finalize_recording_start() {
 
 // Global recording manager and transcription task to keep them alive during recording
 static RECORDING_MANAGER: Mutex<Option<RecordingManager>> = Mutex::new(None);
-static TRANSCRIPTION_TASK: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+static TRANSCRIPTION_TASK: Mutex<Option<JoinHandle<Result<(), String>>>> = Mutex::new(None);
 
 // Listener ID for proper cleanup - prevents microphone from staying active after recording stops
-static TRANSCRIPT_LISTENER_ID: Mutex<Option<tauri::EventId>> = Mutex::new(None);
 
-const TRANSCRIPTION_RUNTIME_START_ERROR_CODE: &str =
-    "TRANSCRIPTION_RUNTIME_INITIALIZATION_FAILED";
+const TRANSCRIPTION_RUNTIME_START_ERROR_CODE: &str = "TRANSCRIPTION_RUNTIME_INITIALIZATION_FAILED";
 const TRANSCRIPTION_RUNTIME_USER_MESSAGE: &str = "Speech recognition could not initialize. Restart Meetily. If the problem continues, repair or reinstall the app.";
 
 // ============================================================================
@@ -158,22 +557,22 @@ pub struct TranscriptionStatus {
     pub last_activity_ms: u64,
 }
 
-fn map_recording_start_error<R: Runtime>(
-    app: &AppHandle<R>,
-    error: RecordingStartError,
-) -> String {
+fn map_recording_start_error<R: Runtime>(app: &AppHandle<R>, error: RecordingStartError) -> String {
     crate::tray::update_tray_menu(app);
 
     match error {
         RecordingStartError::TranscriptionRuntime(source) => {
             error!("Failed to initialize speech recognition: {source:#}");
             let error = RecordingStartError::TranscriptionRuntime(source);
-            if let Err(emit_error) = app.emit("transcription-error", serde_json::json!({
-                "error": error.to_string(),
-                "userMessage": TRANSCRIPTION_RUNTIME_USER_MESSAGE,
-                "actionable": false,
-                "phase": "startup"
-            })) {
+            if let Err(emit_error) = app.emit(
+                "transcription-error",
+                serde_json::json!({
+                    "error": error.to_string(),
+                    "userMessage": TRANSCRIPTION_RUNTIME_USER_MESSAGE,
+                    "actionable": false,
+                    "phase": "startup"
+                }),
+            ) {
                 error!("Failed to emit transcription runtime startup error: {emit_error}");
             }
             TRANSCRIPTION_RUNTIME_START_ERROR_CODE.to_string()
@@ -209,10 +608,29 @@ fn map_recording_start_error<R: Runtime>(
 /// ponytail: sync pre-flight substitution (matches Pro), not catch-and-retry —
 /// stream.rs keeps its hard-fail as the last line of defense. cpal calls
 /// block briefly either way.
+fn explicit_microphone_fallback(requested: Option<&str>, actual: &super::AudioDevice) -> bool {
+    requested.is_some_and(|name| actual.identity_ambiguous || name.trim_end_matches(" (input)") != actual.name)
+}
+
 fn resolve_mic_or_default<R: Runtime>(
     app: &AppHandle<R>,
     requested_name: Option<&str>,
 ) -> Option<Arc<super::AudioDevice>> {
+    #[cfg(windows)]
+    {
+        return match super::devices::platform::windows::resolve_input(requested_name) {
+            Ok(device) => {
+                if explicit_microphone_fallback(requested_name, &device) {
+                    warn!("Requested microphone unavailable or ambiguous; using resolved default microphone");
+                    let _ = app.emit("mic-device-switched", serde_json::json!({"device_name":device.name}));
+                }
+                Some(Arc::new(device))
+            },
+            Err(_) => { let _ = app.emit("mic-unavailable", serde_json::json!({})); None }
+        };
+    }
+    #[cfg(not(windows))]
+    {
     let requested_specific = requested_name.is_some();
 
     match choose_microphone(requested_name, microphone_enumerated, default_input_device) {
@@ -238,6 +656,7 @@ fn resolve_mic_or_default<R: Runtime>(
             let _ = app.emit("mic-unavailable", serde_json::json!({}));
             None
         }
+    }
     }
 }
 
@@ -383,7 +802,10 @@ fn choose_system(
             Some(device)
         }
         Err(e) => {
-            warn!("⚠️ No system audio available: {} — recording will continue with microphone only", e);
+            warn!(
+                "⚠️ No system audio available: {} — recording will continue with microphone only",
+                e
+            );
             None
         }
     }
@@ -397,13 +819,11 @@ async fn prepare_audio_for_recording(
 ) -> Result<(), String> {
     use cpal::traits::{DeviceTrait, HostTrait};
 
-    let wake_name = system_device
-        .map(|s| s.name.clone())
-        .or_else(|| {
-            cpal::default_host()
-                .default_output_device()
-                .and_then(|d| d.name().ok())
-        });
+    let wake_name = system_device.map(|s| s.name.clone()).or_else(|| {
+        cpal::default_host()
+            .default_output_device()
+            .and_then(|d| d.name().ok())
+    });
     if let Some(name) = wake_name {
         if let Err(e) = super::recording_manager::wake_audio_connection(&name).await {
             warn!("[AUDIO_WAKE] Wake failed: {} — proceeding anyway", e);
@@ -431,6 +851,43 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
     app: AppHandle<R>,
     meeting_name: Option<String>,
 ) -> Result<(), String> {
+    start_recording_with_meeting_name_native(
+        app,
+        meeting_name,
+        super::recording_session::StartRoute::OrdinaryUi,
+    )
+    .await
+}
+
+/// Trusted native route only. This function is deliberately not a Tauri command.
+pub(crate) async fn start_recording_with_meeting_name_native<R: Runtime>(
+    app: AppHandle<R>,
+    meeting_name: Option<String>,
+    route: super::recording_session::StartRoute,
+) -> Result<(), String> {
+    start_recording_native_checked(app, meeting_name, route, |_| Ok(())).await
+}
+
+pub(crate) async fn start_recording_native_checked<R: Runtime>(
+    app: AppHandle<R>, meeting_name: Option<String>, route: super::recording_session::StartRoute,
+    check: impl FnOnce(&super::recording_session::Snapshot) -> Result<(), String> + Send,
+) -> Result<(), String> {
+    start_recording_native_checked_with_mic(app, meeting_name, route, None, check, None).await.map(|_| ())
+}
+
+pub(crate) type CaptureAuthority = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
+pub(crate) async fn prepare_with_capture_authority<F: std::future::Future>(preparation: F, authority: Option<&CaptureAuthority>) -> Result<F::Output, String> {
+    let prepared = preparation.await;
+    if let Some(check) = authority { check()?; }
+    Ok(prepared)
+}
+
+pub(crate) async fn start_recording_native_checked_with_mic<R: Runtime>(
+    app: AppHandle<R>, meeting_name: Option<String>, route: super::recording_session::StartRoute,
+    pinned_microphone: Option<Arc<super::AudioDevice>>,
+    check: impl FnOnce(&super::recording_session::Snapshot) -> Result<(), String> + Send,
+    capture_authority: Option<CaptureAuthority>,
+) -> Result<super::recording_session::SessionRef, String> {
     info!(
         "Starting recording with default devices; meeting_name_configured={}",
         meeting_name.is_some()
@@ -438,6 +895,9 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
 
     #[cfg(target_os = "linux")]
     let start_generation = START_GENERATION.load(Ordering::SeqCst);
+    autorecord_reconcile_cleanup_v1(app.clone()).await?;
+    install_speech_emitter(&app);
+    let mut reservation = StartReservation::new_checked(route, check)?;
     let engine_lifecycle_guard = super::common::acquire_engine_lifecycle_lock().await;
     #[cfg(target_os = "linux")]
     if START_GENERATION.load(Ordering::SeqCst) != start_generation { return Err("Recording startup cancelled".into()); }
@@ -458,33 +918,42 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
 
     // Validate that transcription models are available before starting recording
     info!("🔍 Validating transcription model availability before starting recording...");
-    if let Err(validation_error) = transcription::validate_transcription_model_ready(&app).await {
+    let prepared = prepare_with_capture_authority(transcription::engine::prepare_live_engine(&app), capture_authority.as_ref()).await?;
+    if let Err(validation_error) = &prepared {
         error!("Model validation failed: {}", validation_error);
 
         // Emit error event for frontend - actionable: false to show toast instead of modal
         // (download progress is already shown in top-right toast)
-        let _ = app.emit("transcription-error", serde_json::json!({
-            "error": validation_error,
-            "userMessage": format!("Recording cannot start: {}", validation_error),
-            "actionable": false,
-            "phase": "startup"
-        }));
+        let _ = app.emit(
+            "transcription-error",
+            serde_json::json!({
+                "error": validation_error,
+                "userMessage": format!("Recording cannot start: {}", validation_error),
+                "actionable": false,
+                "phase": "startup"
+            }),
+        );
 
-        return Err(validation_error);
+        return Err(validation_error.clone());
     }
+    let (engine, language) = prepared?;
     info!("✅ Transcription model validation passed");
 
     // Notify frontend that startup has begun (surfaces STARTING state)
-    app.emit("recording-starting", serde_json::json!({
-        "message": "Recording initialization started"
-    })).map_err(|e| e.to_string())?;
+    app.emit(
+        "recording-starting",
+        serde_json::json!({
+            "message": "Recording initialization started"
+        }),
+    )
+    .map_err(|e| e.to_string())?;
 
     // Load recording preferences to get auto_save AND device preferences
     let (auto_save, preferred_mic_name, preferred_system_name) =
         match super::recording_preferences::load_recording_preferences(&app).await {
             Ok(prefs) => {
-                info!("📋 Loaded recording preferences: auto_save={}, preferred_mic={:?}, preferred_system={:?}",
-                      prefs.auto_save, prefs.preferred_mic_device, prefs.preferred_system_device);
+                info!("Loaded recording preferences; auto_save={}",
+                      prefs.auto_save);
                 let (mic, system) = prefs.start_device_selection(
                     prefs.preferred_mic_device.clone(),
                     prefs.preferred_system_device.clone(),
@@ -500,7 +969,7 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
     #[cfg(target_os = "linux")]
     let (microphone_device, system_device) = resolve_linux_devices_for_start(&app, preferred_mic_name.as_deref(), preferred_system_name.as_deref()).await?;
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    let microphone_device = resolve_mic_or_default(&app, preferred_mic_name.as_deref());
+    let microphone_device = pinned_microphone.or_else(|| resolve_mic_or_default(&app, preferred_mic_name.as_deref()));
 
     #[cfg(not(target_os = "linux"))]
     let system_device = resolve_system_for_start(&app, preferred_system_name.as_deref());
@@ -521,12 +990,10 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
     let effective_meeting_name = meeting_name.clone().unwrap_or_else(|| {
         // Example: Meeting 2025-10-03_08-25-23
         let now = chrono::Local::now();
-        format!(
-            "Meeting {}",
-            now.format("%Y-%m-%d_%H-%M-%S")
-        )
+        format!("Meeting {}", now.format("%Y-%m-%d_%H-%M-%S"))
     });
     manager.set_meeting_name(Some(effective_meeting_name));
+    manager.set_session_key(reservation.0.as_ref().unwrap().session_id.clone());
 
     #[cfg(target_os = "linux")]
     {
@@ -543,8 +1010,9 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
     });
 
     // Start recording with resolved devices (replaces start_recording_with_defaults_and_auto_save call)
+    if let Some(check) = &capture_authority { check()?; }
     let transcription_receiver = manager
-        .start_recording(microphone_device, system_device, auto_save)
+        .start_recording_authorized(microphone_device, system_device, auto_save, capture_authority)
         .await
         .map_err(|error| map_recording_start_error(&app, error))?;
 
@@ -570,6 +1038,19 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
     let device_event_receiver = manager.take_device_event_receiver();
     let session = manager.get_state().clone();
 
+    let provider = match &engine {
+        transcription::TranscriptionEngine::Provider(_) => "gigaam",
+        transcription::TranscriptionEngine::Parakeet(_) => "parakeet",
+        transcription::TranscriptionEngine::Whisper(_) => "localWhisper",
+    };
+    manager.set_transcription_identity(
+        provider.to_string(),
+        engine.get_current_model().await.unwrap_or_default(),
+        language.clone(),
+    );
+    let sink = manager.transcript_sink();
+    *RECORDING_ENGINE.lock().unwrap() = Some(engine.clone());
+
     // Store the manager globally to keep it alive
     {
         let mut global_manager = RECORDING_MANAGER.lock().unwrap();
@@ -584,61 +1065,43 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
     // Flip recording live + reset per-session flags (speech-detected latch,
     // mic-recovery budget). Shared with the other start path — see helper.
     finalize_recording_start();
-    drop(engine_lifecycle_guard);
+    let accepted_session = reservation.0.as_ref().unwrap().clone();
+    reservation.confirm();
 
     // Start optimized parallel transcription task and store handle
-    let task_handle = transcription::start_transcription_task(app.clone(), transcription_receiver);
+    let task_handle = transcription::start_transcription_task(
+        app.clone(),
+        transcription_receiver,
+        engine,
+        language,
+        sink,
+    );
     {
         let mut global_task = TRANSCRIPTION_TASK.lock().unwrap();
         *global_task = Some(task_handle);
     }
-
-    // CRITICAL: Listen for transcript-update events and save to recording manager
-    // This enables transcript history persistence for page reload sync
-    // Store listener ID for cleanup during stop_recording to ensure microphone is released
-    {
-        use tauri::Listener;
-        let listener_id = app.listen("transcript-update", move |event: tauri::Event| {
-            // Parse the transcript update from the event payload
-            if let Ok(update) = serde_json::from_str::<TranscriptUpdate>(event.payload()) {
-                // Create structured transcript segment
-                let segment = crate::audio::recording_saver::TranscriptSegment {
-                    id: format!("seg_{}", update.sequence_id),
-                    text: update.text.clone(),
-                    audio_start_time: update.audio_start_time,
-                    audio_end_time: update.audio_end_time,
-                    duration: update.duration,
-                    display_time: update.timestamp.clone(), // Use wall-clock timestamp for display
-                    confidence: update.confidence,
-                    sequence_id: update.sequence_id,
-                };
-
-                // Save to recording manager
-                if let Ok(manager_guard) = RECORDING_MANAGER.lock() {
-                    if let Some(manager) = manager_guard.as_ref() {
-                        manager.add_transcript_segment(segment);
-                    }
-                }
-            }
-        });
-        let mut global_listener = TRANSCRIPT_LISTENER_ID.lock().unwrap();
-        *global_listener = Some(listener_id);
-        info!("✅ Transcript-update event listener registered for history persistence");
-    }
+    drop(engine_lifecycle_guard);
 
     // Emit success event
-    app.emit("recording-started", serde_json::json!({
-        "message": "Recording started successfully with parallel processing",
-        "devices": ["Default Microphone", "Default System Audio"],
-        "workers": 3
-    })).map_err(|e| e.to_string())?;
+    app.emit(
+        "recording-started",
+        serde_json::json!({
+            "message": "Recording started successfully with parallel processing",
+            "session": SESSION.lock().unwrap().reference(),
+            "devices": ["Default Microphone", "Default System Audio"],
+            "workers": 3
+        }),
+    )
+    .map_err(|e| e.to_string())?;
 
     // Update tray menu to reflect recording state
-    crate::tray::update_tray_menu(&app);
+    if !cfg!(test) {
+        crate::tray::update_tray_menu(&app);
+    }
 
     info!("✅ Recording started successfully with async-first approach");
 
-    Ok(())
+    Ok(accepted_session)
 }
 
 /// Start recording with specific devices
@@ -657,6 +1120,24 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
     system_device_name: Option<String>,
     meeting_name: Option<String>,
 ) -> Result<(), String> {
+    start_recording_with_devices_native(
+        app,
+        mic_device_name,
+        system_device_name,
+        meeting_name,
+        super::recording_session::StartRoute::OrdinaryUi,
+    )
+    .await
+}
+
+/// Native producers choose origin via a trusted route, never webview arguments.
+pub(crate) async fn start_recording_with_devices_native<R: Runtime>(
+    app: AppHandle<R>,
+    mic_device_name: Option<String>,
+    system_device_name: Option<String>,
+    meeting_name: Option<String>,
+    route: super::recording_session::StartRoute,
+) -> Result<(), String> {
     info!(
         "Starting recording with specific devices; microphone_configured={}, system_audio_configured={}, meeting_name_configured={}",
         mic_device_name.is_some(),
@@ -666,6 +1147,9 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
 
     #[cfg(target_os = "linux")]
     let start_generation = START_GENERATION.load(Ordering::SeqCst);
+    autorecord_reconcile_cleanup_v1(app.clone()).await?;
+    install_speech_emitter(&app);
+    let mut reservation = StartReservation::new(route)?;
     let engine_lifecycle_guard = super::common::acquire_engine_lifecycle_lock().await;
     #[cfg(target_os = "linux")]
     if START_GENERATION.load(Ordering::SeqCst) != start_generation { return Err("Recording startup cancelled".into()); }
@@ -686,26 +1170,35 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
 
     // Validate that transcription models are available before starting recording
     info!("🔍 Validating transcription model availability before starting recording...");
-    if let Err(validation_error) = transcription::validate_transcription_model_ready(&app).await {
+    let prepared = transcription::engine::prepare_live_engine(&app).await;
+    if let Err(validation_error) = &prepared {
         error!("Model validation failed: {}", validation_error);
 
         // Emit error event for frontend - actionable: false to show toast instead of modal
         // (download progress is already shown in top-right toast)
-        let _ = app.emit("transcription-error", serde_json::json!({
-            "error": validation_error,
-            "userMessage": format!("Recording cannot start: {}", validation_error),
-            "actionable": false,
-            "phase": "startup"
-        }));
+        let _ = app.emit(
+            "transcription-error",
+            serde_json::json!({
+                "error": validation_error,
+                "userMessage": format!("Recording cannot start: {}", validation_error),
+                "actionable": false,
+                "phase": "startup"
+            }),
+        );
 
-        return Err(validation_error);
+        return Err(validation_error.clone());
     }
+    let (engine, language) = prepared?;
     info!("✅ Transcription model validation passed");
 
     // Notify frontend that startup has begun (surfaces STARTING state)
-    app.emit("recording-starting", serde_json::json!({
-        "message": "Recording initialization started"
-    })).map_err(|e| e.to_string())?;
+    app.emit(
+        "recording-starting",
+        serde_json::json!({
+            "message": "Recording initialization started"
+        }),
+    )
+    .map_err(|e| e.to_string())?;
 
     let prefs = super::recording_preferences::load_recording_preferences(&app).await
         .map_err(|e| format!("Failed to load recording preferences: {}", e))?;
@@ -735,12 +1228,10 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
     // Always ensure a meeting name is set so incremental saver initializes
     let effective_meeting_name = meeting_name.clone().unwrap_or_else(|| {
         let now = chrono::Local::now();
-        format!(
-            "Meeting {}",
-            now.format("%Y-%m-%d_%H-%M-%S")
-        )
+        format!("Meeting {}", now.format("%Y-%m-%d_%H-%M-%S"))
     });
     manager.set_meeting_name(Some(effective_meeting_name));
+    manager.set_session_key(reservation.0.as_ref().unwrap().session_id.clone());
 
     #[cfg(target_os = "linux")]
     {
@@ -784,6 +1275,19 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
     let device_event_receiver = manager.take_device_event_receiver();
     let session = manager.get_state().clone();
 
+    let provider = match &engine {
+        transcription::TranscriptionEngine::Provider(_) => "gigaam",
+        transcription::TranscriptionEngine::Parakeet(_) => "parakeet",
+        transcription::TranscriptionEngine::Whisper(_) => "localWhisper",
+    };
+    manager.set_transcription_identity(
+        provider.to_string(),
+        engine.get_current_model().await.unwrap_or_default(),
+        language.clone(),
+    );
+    let sink = manager.transcript_sink();
+    *RECORDING_ENGINE.lock().unwrap() = Some(engine.clone());
+
     // Store the manager globally to keep it alive
     {
         let mut global_manager = RECORDING_MANAGER.lock().unwrap();
@@ -798,64 +1302,64 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
     // Flip recording live + reset per-session flags (speech-detected latch,
     // mic-recovery budget). Shared with the other start path — see helper.
     finalize_recording_start();
-    drop(engine_lifecycle_guard);
+    reservation.confirm();
 
     // Start optimized parallel transcription task and store handle
-    let task_handle = transcription::start_transcription_task(app.clone(), transcription_receiver);
+    let task_handle = transcription::start_transcription_task(
+        app.clone(),
+        transcription_receiver,
+        engine,
+        language,
+        sink,
+    );
     {
         let mut global_task = TRANSCRIPTION_TASK.lock().unwrap();
         *global_task = Some(task_handle);
     }
-
-    // CRITICAL: Listen for transcript-update events and save to recording manager
-    // This enables transcript history persistence for page reload sync
-    // Store listener ID for cleanup during stop_recording to ensure microphone is released
-    {
-        use tauri::Listener;
-        let listener_id = app.listen("transcript-update", move |event: tauri::Event| {
-            // Parse the transcript update from the event payload
-            if let Ok(update) = serde_json::from_str::<TranscriptUpdate>(event.payload()) {
-                // Create structured transcript segment
-                let segment = crate::audio::recording_saver::TranscriptSegment {
-                    id: format!("seg_{}", update.sequence_id),
-                    text: update.text.clone(),
-                    audio_start_time: update.audio_start_time,
-                    audio_end_time: update.audio_end_time,
-                    duration: update.duration,
-                    display_time: update.timestamp.clone(), // Use wall-clock timestamp for display
-                    confidence: update.confidence,
-                    sequence_id: update.sequence_id,
-                };
-
-                // Save to recording manager
-                if let Ok(manager_guard) = RECORDING_MANAGER.lock() {
-                    if let Some(manager) = manager_guard.as_ref() {
-                        manager.add_transcript_segment(segment);
-                    }
-                }
-            }
-        });
-        let mut global_listener = TRANSCRIPT_LISTENER_ID.lock().unwrap();
-        *global_listener = Some(listener_id);
-        info!("✅ Transcript-update event listener registered for history persistence");
-    }
+    drop(engine_lifecycle_guard);
 
     // Emit success event
-    app.emit("recording-started", serde_json::json!({
-        "message": "Recording started with custom devices and parallel processing",
-        "devices": [
-            mic_device_name.unwrap_or_else(|| "Default Microphone".to_string()),
-            system_device_name.unwrap_or_else(|| "Default System Audio".to_string())
-        ],
-        "workers": 3
-    })).map_err(|e| e.to_string())?;
+    app.emit(
+        "recording-started",
+        serde_json::json!({
+            "message": "Recording started with custom devices and parallel processing",
+            "session": SESSION.lock().unwrap().reference(),
+            "devices": [
+                mic_device_name.unwrap_or_else(|| "Default Microphone".to_string()),
+                system_device_name.unwrap_or_else(|| "Default System Audio".to_string())
+            ],
+            "workers": 3
+        }),
+    )
+    .map_err(|e| e.to_string())?;
 
     // Update tray menu to reflect recording state
-    crate::tray::update_tray_menu(&app);
+    if !cfg!(test) {
+        crate::tray::update_tray_menu(&app);
+    }
 
     info!("✅ Recording started with custom devices using async-first approach");
 
     Ok(())
+}
+
+fn emit_pending_stop_error<R: Runtime>(app: &AppHandle<R>, error: &str) {
+    let provider = RECORDING_ENGINE
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|engine| match engine {
+            transcription::TranscriptionEngine::Provider(_) => "gigaam",
+            transcription::TranscriptionEngine::Parakeet(_) => "parakeet",
+            transcription::TranscriptionEngine::Whisper(_) => "localWhisper",
+        });
+    let _ = app.emit(
+        "transcription-error",
+        serde_json::json!({
+            "error": error, "userMessage": error, "provider": provider,
+            "phase": "shutdown", "actionable": false,
+        }),
+    );
 }
 
 /// Stop recording with optimized graceful shutdown ensuring NO transcript chunks are lost
@@ -866,15 +1370,82 @@ pub async fn stop_recording<R: Runtime>(
     stop_recording_for_session(app, args, None).await
 }
 
+#[cfg(test)]
+async fn stop_recording_with_timeout<R: Runtime>(
+    app: AppHandle<R>, args: RecordingArgs, drain_timeout: std::time::Duration,
+) -> Result<(), String> {
+    stop_recording_expected(app, args, drain_timeout, None).await
+}
+
+/// Native callers use a session reference to avoid stopping a later recording.
+pub async fn stop_recording_expected<R: Runtime>(
+    app: AppHandle<R>,
+    args: RecordingArgs,
+    drain_timeout: std::time::Duration,
+    expected: Option<super::recording_session::ExpectedSession>,
+) -> Result<(), String> {
+    stop_recording_expected_checked(app, args, drain_timeout, expected, || Ok(())).await
+}
+
+pub(crate) async fn stop_recording_expected_checked<R: Runtime>(
+    app: AppHandle<R>, args: RecordingArgs, drain_timeout: std::time::Duration,
+    expected: Option<super::recording_session::ExpectedSession>,
+    check: impl FnOnce() -> Result<(), String> + Send,
+) -> Result<(), String> {
+    match stop_recording_inner(app, args, drain_timeout, None, expected, check).await? {
+        StopOutcome::Stopped => Ok(()),
+        StopOutcome::AlreadyStopping => Err("Recording stop already in progress".into()),
+        StopOutcome::NotActive => Err("No recording is currently active".into()),
+    }
+}
+
+
 async fn stop_recording_for_session<R: Runtime>(
     app: AppHandle<R>,
     _args: RecordingArgs,
     expected_session: Option<&Arc<super::RecordingState>>,
 ) -> Result<StopOutcome, String> {
-    let (manager_for_cleanup, _stopping_guard) = {
-        let mut manager = RECORDING_MANAGER.lock().unwrap();
+    stop_recording_inner(
+        app, _args, std::time::Duration::from_secs(600), expected_session, None, || Ok(()),
+    ).await
+}
+
+async fn stop_recording_inner<R: Runtime>(
+    app: AppHandle<R>,
+    _args: RecordingArgs,
+    drain_timeout: std::time::Duration,
+    expected_session: Option<&Arc<super::RecordingState>>,
+    expected: Option<super::recording_session::ExpectedSession>,
+    check: impl FnOnce() -> Result<(), String> + Send,
+) -> Result<StopOutcome, String> {
+    // A Linux Stop can cancel capture startup while Start holds the engine lock.
+    #[cfg(target_os = "linux")]
+    if expected_session.is_none() && expected.is_none() && !IS_RECORDING.load(Ordering::SeqCst) {
+        START_GENERATION.fetch_add(1, Ordering::SeqCst);
+        if let Some(cancel) = START_CANCEL.lock().unwrap().as_ref() {
+            cancel.store(true, Ordering::SeqCst);
+        }
+    }
+    // Return promptly while another Stop owns the finalize tail.
+    if IS_RECORDING_STOPPING.load(Ordering::SeqCst) {
+        return Ok(StopOutcome::AlreadyStopping);
+    }
+    let engine_lifecycle_guard = super::common::acquire_engine_lifecycle_lock().await;
+    if IS_RECORDING_STOPPING.load(Ordering::SeqCst) {
+        return Ok(StopOutcome::AlreadyStopping);
+    }
+    check()?;
+    let (manager_for_cleanup, _stopping_guard, stop_reference) = {
+        let mut lifecycle = SESSION.lock().unwrap();
+        if let Some(expected) = &expected {
+            lifecycle.validate(expected)?;
+        }
+        if lifecycle.is_discard() {
+            return Err("Recording discard is in progress".into());
+        }
+        let mut manager_slot = RECORDING_MANAGER.lock().unwrap();
         let admission = take_for_stop(
-            &mut manager,
+            &mut manager_slot,
             &IS_RECORDING_STOPPING,
             IS_RECORDING.load(Ordering::SeqCst),
             |m| expected_session.map_or(true, |s| Arc::ptr_eq(m.get_state(), s)),
@@ -889,12 +1460,23 @@ async fn stop_recording_for_session<R: Runtime>(
         }
         match admission {
             Ok((manager, guard)) => {
+                if !lifecycle.stopping() {
+                    *manager_slot = Some(manager);
+                    return Ok(StopOutcome::AlreadyStopping);
+                }
                 #[cfg(target_os = "linux")]
                 manager.request_capture_finish();
-                (Some(manager), guard)
+                (Some(manager), guard, lifecycle.reference())
             },
             Err(outcome) => return Ok(outcome),
         }
+    };
+
+    // Reservation blocks Start during the tail; don't hold the engine lock while unloading.
+    drop(engine_lifecycle_guard);
+    let mut session_stop = SessionStop {
+        reference: stop_reference,
+        terminal: false,
     };
 
     // Emit shutdown progress to frontend
@@ -927,21 +1509,21 @@ async fn stop_recording_for_session<R: Runtime>(
         }
         Err(e) => {
             error!("❌ Failed to stop audio streams: {}", e);
-            #[cfg(not(target_os = "linux"))]
-            return Err(format!("Failed to stop audio streams: {}", e));
             #[cfg(target_os = "linux")]
             let _ = app.emit("linux-audio-notice", serde_json::json!({"error": true,
                 "message": format!("Some queued audio could not be preserved: {}. Saving the available recording.", e)}));
-        }
-    }
-
-    // Step 1.5: Clean up transcript listener to release microphone
-    // Unlisten transcript-update event to prevent lingering references
-    {
-        use tauri::Listener;
-        if let Some(listener_id) = TRANSCRIPT_LISTENER_ID.lock().unwrap().take() {
-            app.unlisten(listener_id);
-            info!("✅ Transcript-update listener removed");
+            #[cfg(not(target_os = "linux"))]
+            {
+                if let Some(manager) = manager_for_cleanup.as_ref() {
+                    manager
+                        .transcript_sink()
+                        .mark_transcription_failed(e.to_string());
+                }
+                *RECORDING_MANAGER.lock().unwrap() = manager_for_cleanup;
+                let error = format!("Failed to stop audio streams: {}", e);
+                emit_pending_stop_error(&app, &error);
+                return Err(error); // _stopping_guard clears on return
+            }
         }
     }
 
@@ -961,7 +1543,10 @@ async fn stop_recording_for_session<R: Runtime>(
         global_task.take()
     };
 
-    if let Some(task_handle) = transcription_task {
+    let mut drain_failure = manager_for_cleanup
+        .as_ref()
+        .and_then(|manager| manager.transcript_sink().transcription_failure());
+    if let Some(mut task_handle) = transcription_task {
         info!("⏳ Waiting for ALL transcription chunks to be processed (no timeout - preserving every chunk)");
 
         // Enhanced progress monitoring during shutdown
@@ -989,19 +1574,24 @@ async fn stop_recording_for_session<R: Runtime>(
 
         // Wait up to 10 minutes for transcription completion to prevent indefinite hangs
         match tokio::time::timeout(
-            tokio::time::Duration::from_secs(600), // 10 minutes max
-            task_handle
-        ).await {
-            Ok(Ok(())) => {
+            drain_timeout, // production: 10 minutes; boundary tests use a shortened wait
+            &mut task_handle,
+        )
+        .await
+        {
+            Ok(Ok(Ok(()))) => {
                 info!("✅ ALL transcription chunks processed successfully - no data lost");
             }
-            Ok(Err(e)) => {
-                warn!("⚠️ Transcription task completed with error: {:?}", e);
-                // Continue anyway - the worker may have processed most chunks
-            }
+            Ok(Ok(Err(e))) => drain_failure = Some(e),
+            Ok(Err(e)) => drain_failure = Some(format!("Transcription task join failed: {}", e)),
             Err(_) => {
-                warn!("⏱️ Transcription timeout (10 minutes) reached, continuing shutdown to prevent indefinite hang");
-                // Continue shutdown even on timeout - better to lose some chunks than hang forever
+                progress_task.abort();
+                // Keep operation, provider lease, saver and JoinHandle available for a retry.
+                *TRANSCRIPTION_TASK.lock().unwrap() = Some(task_handle);
+                *RECORDING_MANAGER.lock().unwrap() = manager_for_cleanup;
+                let error = "Transcription drain timed out; recording is still pending. Retry Stop to finish saving.".to_string();
+                emit_pending_stop_error(&app, &error);
+                return Err(error);
             }
         }
 
@@ -1024,29 +1614,15 @@ async fn stop_recording_for_session<R: Runtime>(
     info!("🧠 All transcript chunks processed. Now safely unloading transcription model...");
 
     // Determine which provider was used and unload the appropriate model (with timeout)
-    let config = match tokio::time::timeout(
-        tokio::time::Duration::from_secs(30), // 30 seconds max for DB operation
-        crate::api::api::api_get_transcript_config(
-            app.clone(),
-            app.clone().state(),
-            None,
-        )
-    )
-    .await
-    {
-        Ok(Ok(Some(config))) => Some(config.provider),
-        Ok(Ok(None)) => None,
-        Ok(Err(e)) => {
-            warn!("⚠️ Failed to get transcript config: {:?}", e);
-            None
-        }
-        Err(_) => {
-            warn!("⏱️ Transcript config timeout (30s), continuing shutdown");
-            None
-        }
-    };
+    let operation_engine = RECORDING_ENGINE.lock().unwrap().clone();
+    let config = operation_engine.as_ref().map(|engine| match engine {
+        transcription::TranscriptionEngine::Parakeet(_) => "parakeet".to_string(),
+        transcription::TranscriptionEngine::Whisper(_) => "localWhisper".to_string(),
+        transcription::TranscriptionEngine::Provider(_) => "gigaam".to_string(),
+    });
 
     match config.as_deref() {
+        Some("gigaam") => {}
         Some("parakeet") => {
             info!("🦜 Unloading Parakeet model...");
             let engine_clone = {
@@ -1064,7 +1640,10 @@ async fn stop_recording_for_session<R: Runtime>(
                 info!("Current Parakeet model before unload: '{}'", current_model);
 
                 if engine.unload_model().await {
-                    info!("✅ Parakeet model '{}' unloaded successfully", current_model);
+                    info!(
+                        "✅ Parakeet model '{}' unloaded successfully",
+                        current_model
+                    );
                 } else {
                     warn!("⚠️ Failed to unload Parakeet model '{}'", current_model);
                 }
@@ -1102,7 +1681,9 @@ async fn stop_recording_for_session<R: Runtime>(
 
     // Step 3.5: Track meeting ended analytics with privacy-safe metadata
     // Extract all data from manager BEFORE any async operations to avoid Send issues
-    let analytics_data = if let Some(ref manager) = manager_for_cleanup {
+    let analytics_data = if cfg!(test) {
+        None
+    } else if let Some(ref manager) = manager_for_cleanup {
         let state = manager.get_state();
         let stats = state.get_stats();
 
@@ -1121,7 +1702,17 @@ async fn stop_recording_for_session<R: Runtime>(
     };
 
     // Now perform async analytics tracking without holding manager reference
-    if let Some((total_duration, active_duration, pause_duration, transcript_segments_count, had_fatal_error, mic_device_name, sys_device_name, chunks_processed)) = analytics_data {
+    if let Some((
+        total_duration,
+        active_duration,
+        pause_duration,
+        transcript_segments_count,
+        had_fatal_error,
+        mic_device_name,
+        sys_device_name,
+        chunks_processed,
+    )) = analytics_data
+    {
         info!("📊 Collecting analytics for meeting end");
 
         // Helper function to classify device type from device name (privacy-safe)
@@ -1133,7 +1724,8 @@ async fn stop_recording_for_session<R: Runtime>(
                 || name_lower.contains("beats")
                 || name_lower.contains("headphones")
                 || name_lower.contains("bt ")
-                || name_lower.contains("wireless") {
+                || name_lower.contains("wireless")
+            {
                 "Bluetooth"
             } else {
                 "Wired"
@@ -1141,34 +1733,29 @@ async fn stop_recording_for_session<R: Runtime>(
         }
 
         // Get transcription model info (already loaded above for model unload)
-        let transcription_config = match crate::api::api::api_get_transcript_config(
-            app.clone(),
-            app.clone().state(),
-            None,
-        )
-        .await
-        {
-            Ok(Some(config)) => Some((config.provider, config.model)),
-            _ => None,
+        let transcription_config = if let Some(engine) = operation_engine.as_ref() {
+            Some((
+                config.clone().unwrap_or_default(),
+                engine.get_current_model().await.unwrap_or_default(),
+            ))
+        } else {
+            None
         };
 
-        let (transcription_provider, transcription_model) = transcription_config
-            .unwrap_or_else(|| ("unknown".to_string(), "unknown".to_string()));
+        let (transcription_provider, transcription_model) =
+            transcription_config.unwrap_or_else(|| ("unknown".to_string(), "unknown".to_string()));
 
         // Get summary model info from API
-        let summary_config = match crate::api::api::api_get_model_config(
-            app.clone(),
-            app.clone().state(),
-            None,
-        )
-        .await
-        {
-            Ok(Some(config)) => Some((config.provider, config.model)),
-            _ => None,
-        };
+        let summary_config =
+            match crate::api::api::api_get_model_config(app.clone(), app.clone().state(), None)
+                .await
+            {
+                Ok(Some(config)) => Some((config.provider, config.model)),
+                _ => None,
+            };
 
-        let (summary_provider, summary_model) = summary_config
-            .unwrap_or_else(|| ("unknown".to_string(), "unknown".to_string()));
+        let (summary_provider, summary_model) =
+            summary_config.unwrap_or_else(|| ("unknown".to_string(), "unknown".to_string()));
 
         // Classify device types (privacy-safe)
         let microphone_device_type = mic_device_name
@@ -1214,6 +1801,7 @@ async fn stop_recording_for_session<R: Runtime>(
     );
 
     // Perform final cleanup with the manager if available
+    let mut finalized_manager = None;
     let (meeting_folder, meeting_name) = if let Some(mut manager) = manager_for_cleanup {
         info!("🧹 Performing final cleanup and saving recording data");
 
@@ -1221,44 +1809,105 @@ async fn stop_recording_for_session<R: Runtime>(
         let meeting_folder = manager.get_meeting_folder();
         let meeting_name = manager.get_meeting_name();
 
-        match tokio::time::timeout(
-            tokio::time::Duration::from_secs(300), // 5 minutes max for file I/O
-            manager.save_recording_only(&app)
-        ).await {
-            Ok(Ok(_)) => {
-                info!("Recording data saved successfully during cleanup");
+        if drain_failure.is_some() {
+            manager
+                .transcript_sink()
+                .mark_transcription_failed(drain_failure.clone().unwrap());
+        }
+        // Finalization owns the writer until FFmpeg and file writes actually finish.
+        // Cancelling this future on a timer could orphan a child writing the same folder.
+        if let Err(e) = manager.save_recording_only(&app).await {
+            if manager.transcript_sink().is_empty_audio_recording().await {
+                if let Some(reference) = &session_stop.reference { SESSION.lock().unwrap().terminal(reference, "empty"); }
+                session_stop.terminal = true;
+                IS_RECORDING.store(false, Ordering::SeqCst);
+                RECORDING_ENGINE.lock().unwrap().take();
+                if !cfg!(test) {
+                    crate::tray::update_tray_menu(&app);
+                }
+                let message = "No audio data was received. Recording stopped without saving audio. Any existing partial files have been kept.";
+                let _ = app.emit(
+                    "transcription-error",
+                    serde_json::json!({
+                        "error": e.to_string(), "userMessage": message, "phase": "shutdown",
+                        "actionable": false, "provider": config,
+                        "folder_path": meeting_folder, "meeting_name": meeting_name
+                    }),
+                );
+                return Err(message.into());
             }
-            Ok(Err(_)) => {
-                warn!("Recording cleanup failed; transcripts preserved");
-                // Don't fail shutdown - transcripts are already preserved
-            }
-            Err(_) => {
-                warn!("⏱️ File I/O timeout (5 minutes) reached during save, continuing shutdown");
-                // Don't fail shutdown - transcripts are already preserved
-            }
+            *RECORDING_MANAGER.lock().unwrap() = Some(manager);
+            let error = format!("Recording save failed: {}", e);
+            emit_pending_stop_error(&app, &error);
+            return Err(error);
         }
 
+        finalized_manager = Some(manager);
         (meeting_folder, meeting_name)
     } else {
         info!("ℹ️ No recording manager available for cleanup");
         (None, None)
     };
 
-    // Set recording flag to false
-    info!("🔍 Setting IS_RECORDING to false");
-    IS_RECORDING.store(false, Ordering::SeqCst);
-    // IS_RECORDING_STOPPING is cleared by _stopping_guard on scope exit.
+    if let Some(error) = drain_failure {
+        IS_RECORDING.store(false, Ordering::SeqCst);
+        RECORDING_ENGINE.lock().unwrap().take();
+        session_stop.terminal = true;
+        if !cfg!(test) {
+            crate::tray::update_tray_menu(&app);
+        }
+        let _ = app.emit("transcription-error", serde_json::json!({"error": error, "userMessage": format!("Transcription failed. Available partial transcripts and recording metadata were saved locally, but the meeting was not added to the database. Audio is available only if audio saving was enabled. {}", error), "phase": "shutdown", "actionable": false, "provider": config, "folder_path": meeting_folder, "meeting_name": meeting_name}));
+        return Err(format!(
+            "Recording audio and available transcripts saved, but transcription failed: {}",
+            error
+        ));
+    }
 
     // Step 4.5: Prepare metadata for frontend (NO database save)
     // NOTE: We do NOT save to database here. The frontend will save after all transcripts are displayed.
     // This ensures the user sees all transcripts streaming in before the database save happens.
     let (folder_path_str, meeting_name_str) = match (&meeting_folder, &meeting_name) {
-        (Some(path), Some(name)) => (
-            Some(path.to_string_lossy().to_string()),
-            Some(name.clone()),
-        ),
+        (Some(path), Some(name)) => (Some(path.to_string_lossy().to_string()), Some(name.clone())),
         _ => (None, None),
     };
+
+    if session_stop.reference.is_some() {
+        let payload = (|| -> Result<Vec<serde_json::Value>, String> {
+            let folder = meeting_folder.as_ref().ok_or("Missing session recovery folder")?;
+            let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(folder.join("transcripts.json")).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+            let segments = saved.as_array().or_else(|| saved.get("segments").and_then(|v| v.as_array())).ok_or("Invalid recovery transcripts")?;
+            let transcripts = segments.iter().map(|segment| {
+                let mut value = segment.clone();
+                value["timestamp"] = segment.get("display_time").cloned().unwrap_or(serde_json::json!("00:00"));
+                value
+            }).collect();
+            Ok(transcripts)
+        })();
+        let transcripts = match payload {
+            Ok(transcripts) => transcripts,
+            Err(error) => {
+                // Keep the stopped writer owner and Stop retry eligibility until
+                // the durable payload can be read. No new capture is permitted.
+                *RECORDING_MANAGER.lock().unwrap() = finalized_manager.take();
+                emit_pending_stop_error(&app, &error);
+                return Err(error);
+            }
+        };
+        // The frontend may react immediately to finalization_required. Publish
+        // native completion only after payload preparation has succeeded.
+        IS_RECORDING.store(false, Ordering::SeqCst);
+        SESSION.lock().unwrap().require_save(folder_path_str.clone(), meeting_name_str.clone().unwrap_or_else(|| "New Meeting".into()), transcripts);
+        let _ = app.emit("autorecord_event_v1", SESSION.lock().unwrap().snapshot());
+        // Drop must not change finalizing_save into retryable failure after success.
+        session_stop.reference = None;
+    }
+
+    // Set recording flag to false
+    info!("🔍 Setting IS_RECORDING to false");
+    IS_RECORDING.store(false, Ordering::SeqCst);
+    // IS_RECORDING_STOPPING is cleared by _stopping_guard on scope exit.
+
+    RECORDING_ENGINE.lock().unwrap().take();
 
     info!(
         "Preparing recording metadata for frontend save; folder_available={}, meeting_name_available={}",
@@ -1291,7 +1940,9 @@ async fn stop_recording_for_session<R: Runtime>(
     .map_err(|e| e.to_string())?;
 
     // Update tray menu to reflect stopped state
-    crate::tray::update_tray_menu(&app);
+    if !cfg!(test) {
+        crate::tray::update_tray_menu(&app);
+    }
 
     info!("🎉 Recording stopped successfully with ZERO transcript chunks lost");
     Ok(StopOutcome::Stopped)
@@ -1336,7 +1987,9 @@ pub async fn pause_recording<R: Runtime>(app: AppHandle<R>) -> Result<(), String
         .map_err(|e| e.to_string())?;
 
         // Update tray menu to reflect paused state
-        crate::tray::update_tray_menu(&app);
+        if !cfg!(test) {
+            crate::tray::update_tray_menu(&app);
+        }
 
         info!("Recording paused successfully");
         Ok(())
@@ -1370,7 +2023,9 @@ pub async fn resume_recording<R: Runtime>(app: AppHandle<R>) -> Result<(), Strin
         .map_err(|e| e.to_string())?;
 
         // Update tray menu to reflect resumed state
-        crate::tray::update_tray_menu(&app);
+        if !cfg!(test) {
+            crate::tray::update_tray_menu(&app);
+        }
 
         info!("Recording resumed successfully");
         Ok(())
@@ -1393,11 +2048,13 @@ pub async fn is_recording_paused() -> bool {
 /// Get detailed recording state
 #[tauri::command]
 pub async fn get_recording_state() -> serde_json::Value {
+    let session = SESSION.lock().unwrap().snapshot();
     let is_recording = IS_RECORDING.load(Ordering::SeqCst);
     let manager_guard = RECORDING_MANAGER.lock().unwrap();
 
     if let Some(manager) = manager_guard.as_ref() {
         serde_json::json!({
+            "session_metadata": session,
             "is_recording": is_recording,
             "is_paused": manager.is_paused(),
             "is_active": manager.is_active(),
@@ -1408,6 +2065,7 @@ pub async fn get_recording_state() -> serde_json::Value {
         })
     } else {
         serde_json::json!({
+            "session_metadata": session,
             "is_recording": is_recording,
             "is_paused": false,
             "is_active": false,
@@ -1425,7 +2083,9 @@ pub async fn get_recording_state() -> serde_json::Value {
 pub async fn get_meeting_folder_path() -> Result<Option<String>, String> {
     let manager_guard = RECORDING_MANAGER.lock().unwrap();
     if let Some(manager) = manager_guard.as_ref() {
-        Ok(manager.get_meeting_folder().map(|p| p.to_string_lossy().to_string()))
+        Ok(manager
+            .get_meeting_folder()
+            .map(|p| p.to_string_lossy().to_string()))
     } else {
         Ok(None)
     }
@@ -1434,7 +2094,8 @@ pub async fn get_meeting_folder_path() -> Result<Option<String>, String> {
 /// Get accumulated transcript segments from current recording session
 /// Used for syncing frontend state after page reload during active recording
 #[tauri::command]
-pub async fn get_transcript_history() -> Result<Vec<crate::audio::recording_saver::TranscriptSegment>, String> {
+pub async fn get_transcript_history(
+) -> Result<Vec<crate::audio::recording_saver::TranscriptSegment>, String> {
     let manager_guard = RECORDING_MANAGER.lock().unwrap();
 
     if let Some(manager) = manager_guard.as_ref() {
@@ -1470,7 +2131,6 @@ pub async fn get_active_audio_output() -> Result<super::playback_monitor::AudioO
         .map_err(|e| format!("Failed to get audio output info: {}", e))
 }
 
-
 // ============================================================================
 // MIC HOT-SWAP (disconnect recovery)
 // ============================================================================
@@ -1478,11 +2138,13 @@ pub async fn get_active_audio_output() -> Result<super::playback_monitor::AudioO
 // Guard against concurrent mic hot-swap tasks. Only used by the disconnect
 // fallback path (trigger_mic_fallback_to_default) — the "chase the new
 // default" auto-swap has been removed.
-static MIC_SWAP_IN_PROGRESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MIC_SWAP_IN_PROGRESS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 // Bounded retry budget for the disconnect fallback (P1 #2). Counts COMPLETED
 // failed attempts; MIC_SWAP_IN_PROGRESS still prevents overlapping swaps.
-static MIC_FALLBACK_FAILED_ATTEMPTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static MIC_FALLBACK_FAILED_ATTEMPTS: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
 const MAX_MIC_FALLBACK_ATTEMPTS: u32 = 3;
 
 /// Perform mic hot-swap using phased locking — never holds RECORDING_MANAGER during I/O
@@ -1544,7 +2206,9 @@ async fn do_mic_swap(device_name: &str, expected_device_name: &str, session: &Ar
     // Phase 1: Lock briefly — verify identity, take old stream OUT (no teardown under lock)
     let old_mic = {
         let mut guard = RECORDING_MANAGER.lock().unwrap();
-        let manager = guard.as_mut().ok_or_else(|| "Recording manager not available".to_string())?;
+        let manager = guard
+            .as_mut()
+            .ok_or_else(|| "Recording manager not available".to_string())?;
         if !manager.is_recording() {
             return Err("Recording stopped — aborting mic hot-swap".to_string());
         }
@@ -1586,13 +2250,18 @@ async fn do_mic_swap(device_name: &str, expected_device_name: &str, session: &Ar
         super::DeviceType::Input,
     ));
 
-    info!("[HOT_SWAP] Creating new mic stream for '{}' (lock released)", device_name);
+    info!(
+        "[HOT_SWAP] Creating new mic stream for '{}' (lock released)",
+        device_name
+    );
     let new_stream = super::stream::AudioStream::create(
         device_arc.clone(),
         session.clone(),
         super::recording_state::DeviceType::Microphone,
         None,
-    ).await.map_err(|e| format!("Failed to create mic stream: {}", e))?;
+    )
+    .await
+    .map_err(|e| format!("Failed to create mic stream: {}", e))?;
 
     // Resolve the current default output OUTSIDE the lock — a CoreAudio stall here
     // must not block stop_recording (which needs RECORDING_MANAGER). (P1 #1)
@@ -1626,7 +2295,9 @@ async fn do_mic_swap(device_name: &str, expected_device_name: &str, session: &Ar
                 info!("[HOT_SWAP] Mic hot-swap to '{}' completed", device_name);
             }
             Some(_) => {
-                return Err("Session changed during hot-swap — discarding stale mic stream".to_string());
+                return Err(
+                    "Session changed during hot-swap — discarding stale mic stream".to_string(),
+                );
             }
             None => {
                 return Err("Recording manager gone during hot-swap".to_string());
@@ -1721,14 +2392,23 @@ fn spawn_device_event_processor<R: Runtime>(
                 }
             };
             // Skip if recording has stopped
-            if !recording_live() {
-                info!("[DEVICE_EVENTS] Recording stopped — ignoring event: {:?}", event);
+            if !session_live(&session) {
+                info!(
+                    "[DEVICE_EVENTS] Recording stopped — ignoring event: {:?}",
+                    event
+                );
                 continue;
             }
 
             match event {
-                DeviceEvent::DeviceDisconnected { ref device_name, ref device_type } => {
-                    info!("[DEVICE_EVENTS] Device disconnected: '{}' ({:?})", device_name, device_type);
+                DeviceEvent::DeviceDisconnected {
+                    ref device_name,
+                    ref device_type,
+                } => {
+                    info!(
+                        "[DEVICE_EVENTS] Device disconnected: '{}' ({:?})",
+                        device_name, device_type
+                    );
                     // The only automatic mid-recording mic change allowed:
                     // when the active microphone dies, fall back to the
                     // system default input. Triggered after the device
@@ -1749,7 +2429,10 @@ fn spawn_device_event_processor<R: Runtime>(
                         });
                     }
                 }
-                DeviceEvent::DeviceReconnected { ref device_name, ref device_type } => {
+                DeviceEvent::DeviceReconnected {
+                    ref device_name,
+                    ref device_type,
+                } => {
                     // Per product decision: once we have fallen back to the
                     // built-in mic we stay there for the rest of the meeting.
                     // This is intentional — just log and do nothing.
@@ -2073,7 +2756,10 @@ async fn trigger_mic_fallback_to_default<R: Runtime>(
     // emitting or spending the recovery budget here would fire against B with
     // A's device. Covers the default_input_device() error branch below.
     if !session_live(&session) {
-        info!("[MIC_FALLBACK] Session no longer live after wait — aborting fallback for '{}'", disconnected_name);
+        info!(
+            "[MIC_FALLBACK] Session no longer live after wait — aborting fallback for '{}'",
+            disconnected_name
+        );
         return;
     }
 
@@ -2150,7 +2836,10 @@ async fn trigger_mic_fallback_to_default<R: Runtime>(
                 return;
             }
             Err(e) => {
-                error!("[MIC_FALLBACK] Failed to re-query default input device: {}", e);
+                error!(
+                    "[MIC_FALLBACK] Failed to re-query default input device: {}",
+                    e
+                );
                 let _ = app.emit(
                     "mic-swap-failed",
                     serde_json::json!({
@@ -2217,7 +2906,10 @@ async fn trigger_mic_fallback_to_default<R: Runtime>(
     // Stop may have started during the sleeps above — bail before touching
     // the (possibly already taken) manager.
     if !session_live(&session) {
-        info!("[MIC_FALLBACK] Recording stopping — aborting fallback for '{}'", disconnected_name);
+        info!(
+            "[MIC_FALLBACK] Recording stopping — aborting fallback for '{}'",
+            disconnected_name
+        );
         return;
     }
 
@@ -2611,3 +3303,859 @@ mod linux_recovery_tests {
         assert_eq!(session.get_microphone_device().unwrap().name, "replacement");
     }
 }
+
+#[cfg(test)]
+mod live_command_tests {
+    #[test]
+    fn gesture_explicit_fallback_retains_actual_device_notification_decision() {
+        let mut actual = super::super::devices::AudioDevice::new("Default mic".into(), super::super::devices::DeviceType::Input);
+        assert!(super::explicit_microphone_fallback(Some("Missing (input)"), &actual));
+        assert!(!super::explicit_microphone_fallback(None, &actual));
+        assert!(!super::explicit_microphone_fallback(Some("Default mic (input)"), &actual));
+        actual.identity_ambiguous = true;
+        assert!(super::explicit_microphone_fallback(Some("Default mic (input)"), &actual));
+    }
+    #[tokio::test]
+    async fn gesture_preparation_rechecks_authority_before_capture_without_capture() {
+        let epoch = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let guard_epoch = epoch.clone();
+        let check: super::CaptureAuthority = std::sync::Arc::new(move || {
+            if guard_epoch.load(std::sync::atomic::Ordering::SeqCst) == 1 { Ok(()) } else { Err("stale gesture".into()) }
+        });
+        let mut lifecycle = super::super::recording_session::Lifecycle::new();
+        let reserved = lifecycle.reserve(super::super::recording_session::StartRoute::Gesture).unwrap();
+        let result = super::prepare_with_capture_authority(async {
+            tokio::task::yield_now().await;
+            epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            "synthetic prepared engine"
+        }, Some(&check)).await;
+        assert!(result.is_err());
+        lifecycle.finish(&reserved);
+        assert!(lifecycle.snapshot().session.is_none());
+        assert_eq!(super::prepare_with_capture_authority(async { "manual/hotkey" }, None).await.unwrap(), "manual/hotkey");
+    }
+
+    use super::*;
+    use crate::audio::recording_saver::RecordingSaver;
+    use crate::audio::transcription::provider::{
+        TranscriptResult, TranscriptionError, TranscriptionProvider,
+    };
+    use crate::audio::transcription::TranscriptionEngine;
+    use crate::database::{manager::DatabaseManager, repositories::setting::SettingsRepository};
+    use tauri::Listener;
+
+    // Restore the existing command globals even when a test assertion unwinds.
+    struct Restore {
+        manager: Option<RecordingManager>,
+        task: Option<JoinHandle<Result<(), String>>>,
+        engine: Option<TranscriptionEngine>,
+        active: bool,
+        stopping: bool,
+        language: String,
+        lifecycle: Option<super::super::recording_session::Lifecycle>,
+    }
+    impl Restore {
+        fn capture() -> Self {
+            Self {
+                manager: RECORDING_MANAGER.lock().unwrap().take(),
+                task: TRANSCRIPTION_TASK.lock().unwrap().take(),
+                engine: RECORDING_ENGINE.lock().unwrap().take(),
+                active: IS_RECORDING.swap(false, Ordering::SeqCst),
+                stopping: IS_RECORDING_STOPPING.swap(false, Ordering::SeqCst),
+                language: crate::LANGUAGE_PREFERENCE.lock().unwrap().clone(),
+                lifecycle: Some(std::mem::replace(
+                    &mut *SESSION.lock().unwrap(),
+                    super::super::recording_session::Lifecycle::new(),
+                )),
+            }
+        }
+    }
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            if let Some(task) = TRANSCRIPTION_TASK.lock().unwrap().take() {
+                task.abort();
+            }
+            *RECORDING_MANAGER.lock().unwrap() = self.manager.take();
+            *TRANSCRIPTION_TASK.lock().unwrap() = self.task.take();
+            *RECORDING_ENGINE.lock().unwrap() = self.engine.take();
+            *SESSION.lock().unwrap() = self.lifecycle.take().unwrap();
+            IS_RECORDING.store(self.active, Ordering::SeqCst);
+            IS_RECORDING_STOPPING.store(self.stopping, Ordering::SeqCst);
+            *crate::LANGUAGE_PREFERENCE.lock().unwrap() = self.language.clone();
+        }
+    }
+    struct Controlled {
+        mode: u8,
+        count: std::sync::atomic::AtomicUsize,
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+    #[async_trait::async_trait]
+    impl TranscriptionProvider for Controlled {
+        async fn transcribe(
+            &self,
+            _: Vec<f32>,
+            language: Option<String>,
+        ) -> Result<TranscriptResult, TranscriptionError> {
+            assert_eq!(language.as_deref(), Some("ru"));
+            let index = self.count.fetch_add(1, Ordering::SeqCst);
+            if index == 1 {
+                self.entered.notify_one();
+                match self.mode {
+                    1 => {
+                        return Err(TranscriptionError::EngineFailed(
+                            "controlled command failure".into(),
+                        ))
+                    }
+                    2 => self.release.notified().await,
+                    3 => panic!("controlled command worker panic"),
+                    _ => {}
+                }
+            }
+            Ok(TranscriptResult {
+                text: format!("synthetic segment {index}"),
+                confidence: None,
+                is_partial: false,
+            })
+        }
+        async fn is_model_loaded(&self) -> bool {
+            true
+        }
+        async fn get_current_model(&self) -> Option<String> {
+            Some("v3_ctc".into())
+        }
+        fn provider_name(&self) -> &'static str {
+            "gigaam"
+        }
+    }
+    async fn mock_app(root: &std::path::Path) -> AppHandle<tauri::test::MockRuntime> {
+        let db = DatabaseManager::new(
+            root.join("test.sqlite").to_str().unwrap(),
+            root.join("absent.sqlite").to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        app.manage(crate::state::AppState { db_manager: db });
+        app.handle().clone()
+    }
+    fn seed(
+        folder: &std::path::Path,
+        mode: u8,
+        app: AppHandle<tauri::test::MockRuntime>,
+    ) -> Arc<Controlled> {
+        let mut saver = RecordingSaver::test_folder(folder.into());
+        saver.set_transcription_identity("gigaam".into(), "v3_ctc".into(), Some("ru".into()));
+        let manager = RecordingManager::with_test_saver(saver.clone());
+        manager.get_state().start_recording().unwrap();
+        let provider = Arc::new(Controlled {
+            mode,
+            count: std::sync::atomic::AtomicUsize::new(0),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        let engine = TranscriptionEngine::Provider(provider.clone());
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let worker = transcription::start_transcription_task(
+            app,
+            receiver,
+            engine.clone(),
+            Some("ru".into()),
+            saver,
+        );
+        for id in [1, 2] {
+            sender
+                .send(crate::audio::AudioChunk {
+                    data: vec![0.1; 16000],
+                    sample_rate: 16000,
+                    timestamp: id as f64,
+                    chunk_id: id,
+            source_span: None,
+            live_transcript: None,
+                    device_type: super::super::recording_state::DeviceType::Microphone,
+                })
+                .unwrap();
+        }
+        drop(sender);
+        *RECORDING_MANAGER.lock().unwrap() = Some(manager);
+        *TRANSCRIPTION_TASK.lock().unwrap() = Some(worker);
+        *RECORDING_ENGINE.lock().unwrap() = Some(engine);
+        let mut lifecycle = SESSION.lock().unwrap();
+        let reference = lifecycle
+            .reserve(super::super::recording_session::StartRoute::OrdinaryUi)
+            .unwrap();
+        lifecycle.confirm(&reference);
+        IS_RECORDING.store(true, Ordering::SeqCst);
+        provider
+    }
+    fn args() -> RecordingArgs {
+        RecordingArgs {
+            save_path: String::new(),
+        }
+    }
+    fn json(folder: &std::path::Path, name: &str) -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(folder.join(name)).unwrap()).unwrap()
+    }
+
+    fn discard_seed(root: &std::path::Path) -> (super::super::recording_session::SessionRef, String) {
+        let mut lifecycle = SESSION.lock().unwrap();
+        let reference = lifecycle.reserve(super::super::recording_session::StartRoute::Hotkey).unwrap();
+        lifecycle.confirm(&reference);
+        let (_, discard, _, _) = lifecycle.issue_start_prompt_with_discard(true).unwrap();
+        assert!(lifecycle.activate_notification(&discard.unwrap()).unwrap().is_some());
+        let operation = lifecycle.operation().unwrap();
+        drop(lifecycle);
+        std::fs::create_dir_all(root).unwrap();
+        std::fs::write(root.join("metadata.json"), serde_json::to_vec(&serde_json::json!({"session_key":reference.session_id})).unwrap()).unwrap();
+        std::fs::write(root.join("transcripts.json"), b"synthetic").unwrap();
+        *RECORDING_MANAGER.lock().unwrap() = Some(RecordingManager::with_test_saver(RecordingSaver::test_folder(root.into())));
+        IS_RECORDING.store(true, Ordering::SeqCst);
+        (reference, operation)
+    }
+    #[tokio::test]
+    async fn discard_command_commit_failure_never_stops_or_deletes_and_retry_keeps_operation() {
+        let _serial = super::super::common::LEGACY_TEST_ENGINE_LOCK.lock().await;
+        let _restore = Restore::capture();
+        let root = tempfile::tempdir().unwrap(); let app = mock_app(root.path()).await;
+        let folder = root.path().join("cancelled");
+        let (reference, operation) = discard_seed(&folder);
+        let state = app.state::<crate::state::AppState>(); let pool = state.db_manager.pool();
+        sqlx::query("CREATE TRIGGER synthetic_intent_failure BEFORE INSERT ON recording_discard_intents BEGIN SELECT RAISE(ABORT, 'synthetic'); END").execute(pool).await.unwrap();
+        assert!(dispatch_discard(&app).await.is_err());
+        assert!(folder.join("transcripts.json").exists());
+        assert!(IS_RECORDING.load(Ordering::SeqCst));
+        assert!(RECORDING_MANAGER.lock().unwrap().is_some());
+        assert!(!SESSION.lock().unwrap().stopping());
+        assert_eq!(SESSION.lock().unwrap().operation().as_deref(), Some(operation.as_str()));
+        assert!(StartReservation::new(super::super::recording_session::StartRoute::OrdinaryUi).is_err());
+        sqlx::query("DROP TRIGGER synthetic_intent_failure").execute(pool).await.unwrap();
+        autorecord_retry_cleanup_v1(app.clone(), reference.clone(), operation.clone()).await.unwrap();
+        assert!(!folder.exists());
+        let snapshot = autorecord_snapshot_v1().await;
+        assert_eq!(snapshot.phase, "cleanup_pending");
+        let pending = snapshot.pending_ack.unwrap(); assert_eq!(pending.kind, "cleanup");
+        assert_eq!(pending.payload.operation_id, operation);
+        let ack = super::super::recording_session::Ack { version: 1, runtime_id: snapshot.runtime_id, session: reference,
+            operation_id: operation, layer: "indexeddb_recovery".into(), outcome: "complete".into(), meeting_id: None, error_code: None };
+        autorecord_ack_v1(app.clone(), ack).await.unwrap();
+        let done = autorecord_snapshot_v1().await;
+        assert_eq!(done.phase, "idle"); assert_eq!(done.last_outcome.unwrap().outcome, "discarded");
+        assert!(StartReservation::new(super::super::recording_session::StartRoute::OrdinaryUi).is_ok());
+    }
+    #[tokio::test]
+    async fn discard_command_worker_timeout_keeps_inventory_and_retry_waits_for_join() {
+        let _serial = super::super::common::LEGACY_TEST_ENGINE_LOCK.lock().await;
+        let _restore = Restore::capture();
+        let root = tempfile::tempdir().unwrap(); let app = mock_app(root.path()).await;
+        let folder = root.path().join("cancelled");
+        let (_, operation) = discard_seed(&folder);
+        let gate = Arc::new(tokio::sync::Notify::new()); let writer_gate = gate.clone();
+        let late = folder.join("transcripts.json");
+        *TRANSCRIPTION_TASK.lock().unwrap() = Some(tokio::spawn(async move {
+            writer_gate.notified().await; std::fs::write(late, b"synthetic late writer").unwrap(); Ok(())
+        }));
+        let state = app.state::<crate::state::AppState>(); let pool = state.db_manager.pool();
+        assert_eq!(execute_discard_with_timeout(&app, pool, std::time::Duration::from_millis(5)).await.unwrap_err(), "transcription_writer_pending");
+        assert!(TRANSCRIPTION_TASK.lock().unwrap().is_some()); assert!(folder.join("metadata.json").exists());
+        assert!(folder.join("transcripts.json").exists());
+        gate.notify_one();
+        execute_discard_with_timeout(&app, pool, std::time::Duration::from_secs(1)).await.unwrap();
+        assert!(!folder.exists());
+        assert_eq!(autorecord_snapshot_v1().await.pending_ack.unwrap().payload.operation_id, operation);
+    }
+    #[tokio::test]
+    async fn discard_command_pipeline_timeout_preserves_writer_owner_for_retry() {
+        let _serial = super::super::common::LEGACY_TEST_ENGINE_LOCK.lock().await;
+        let _restore = Restore::capture();
+        let root = tempfile::tempdir().unwrap();
+        let app = mock_app(root.path()).await;
+        let folder = root.path().join("cancelled");
+        discard_seed(&folder);
+        let release = Arc::new(tokio::sync::Notify::new());
+        let gate = release.clone();
+        let late = folder.join("transcripts.json");
+        let task = tokio::spawn(async move {
+            gate.notified().await;
+            std::fs::write(late, b"synthetic pipeline writer")?;
+            Ok(())
+        });
+        RECORDING_MANAGER.lock().unwrap().as_mut().unwrap().set_discard_test_task(task);
+        let state = app.state::<crate::state::AppState>();
+        assert_eq!(execute_discard_with_timeout(&app, state.db_manager.pool(), std::time::Duration::from_millis(5)).await.unwrap_err(), "recording_stop_pending");
+        assert!(RECORDING_MANAGER.lock().unwrap().is_some());
+        assert!(folder.join("metadata.json").exists());
+        assert!(folder.join("transcripts.json").exists());
+        release.notify_one();
+        execute_discard_with_timeout(&app, state.db_manager.pool(), std::time::Duration::from_secs(1)).await.unwrap();
+        assert!(!folder.exists());
+    }
+    #[tokio::test]
+    async fn discard_reconcile_does_not_expose_idle_before_the_next_pending_intent() {
+        use crate::database::repositories::recording_discard::{RecordingDiscardRepository as Repo, DiscardIntent};
+        let _serial = super::super::common::LEGACY_TEST_ENGINE_LOCK.lock().await;
+        let _restore = Restore::capture();
+        let root = tempfile::tempdir().unwrap();
+        let app = mock_app(root.path()).await;
+        let state = app.state::<crate::state::AppState>();
+        let pool = state.db_manager.pool();
+        for (index, name) in ["ready-A", "pending-B"].into_iter().enumerate() {
+            let intent = DiscardIntent {
+                session: super::super::recording_session::SessionRef { session_id: name.into(), generation: (index+1).to_string() },
+                operation_id: name.into(),
+                inventory: super::super::recording_discard::Inventory { folder: root.path().join(name) },
+                writers_stopped: false, native_artifacts: false, meeting_db: false, native_recovery: false, indexeddb_recovery: false,
+            };
+            Repo::insert(pool, &intent).await.unwrap();
+            for layer in ["writers_stopped", "native_artifacts", "meeting_db", "native_recovery"] {
+                Repo::proof(pool, name, layer).await.unwrap();
+            }
+            if index == 0 { Repo::proof(pool, name, "indexeddb_recovery").await.unwrap(); }
+        }
+        let snapshot = autorecord_reconcile_cleanup_v1(app.clone()).await.unwrap();
+        assert_eq!(snapshot.phase, "cleanup_pending");
+        assert_eq!(snapshot.session.unwrap().session_id, "pending-B");
+        assert_eq!(Repo::pending(pool).await.unwrap().len(), 1);
+        assert!(StartReservation::new(super::super::recording_session::StartRoute::OrdinaryUi).is_err());
+    }
+    #[tokio::test]
+    async fn discard_native_audio_recovery_waits_and_rejects_before_any_writer() {
+        use crate::database::repositories::recording_discard::{RecordingDiscardRepository as Repo, DiscardIntent};
+        let _serial = super::super::common::LEGACY_TEST_ENGINE_LOCK.lock().await;
+        let _restore = Restore::capture();
+        let root = tempfile::tempdir().unwrap();
+        let app = mock_app(root.path()).await;
+        let folder = root.path().join("cancelled");
+        std::fs::create_dir_all(folder.join(".checkpoints")).unwrap();
+        let metadata = br#"{"session_key":"cancelled"}"#;
+        std::fs::write(folder.join("metadata.json"), metadata).unwrap();
+        let checkpoint = folder.join(".checkpoints/audio_chunk_000.mp4");
+        std::fs::write(&checkpoint, b"synthetic checkpoint; never invoke FFmpeg").unwrap();
+        let state = app.state::<crate::state::AppState>();
+        Repo::insert(state.db_manager.pool(), &DiscardIntent {
+            session: super::super::recording_session::SessionRef { session_id: "cancelled".into(), generation: "1".into() },
+            operation_id: "cancelled".into(),
+            inventory: super::super::recording_discard::Inventory::capture(folder.clone(), "cancelled").unwrap(),
+            writers_stopped: false, native_artifacts: false, meeting_db: false, native_recovery: false, indexeddb_recovery: false,
+        }).await.unwrap();
+        let guard = DISCARD_COORDINATOR.lock().await;
+        let future = super::super::incremental_saver::recover_audio_from_checkpoints(app.clone(), folder.to_string_lossy().into_owned(), 48000);
+        tokio::pin!(future);
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(5), &mut future).await.is_err());
+        drop(guard);
+        assert_eq!(future.await.err().as_deref(), Some("recording_discarded"));
+        assert_eq!(std::fs::read(folder.join("metadata.json")).unwrap(), metadata);
+        assert_eq!(std::fs::read(checkpoint).unwrap(), b"synthetic checkpoint; never invoke FFmpeg");
+        assert!(!folder.join("audio.mp4").exists());
+    }
+    #[tokio::test]
+    async fn discard_command_outer_panic_or_cancel_never_turns_missing_handle_into_writer_proof() {
+        let _serial = super::super::common::LEGACY_TEST_ENGINE_LOCK.lock().await;
+        let _restore = Restore::capture();
+        for cancel in [false, true] {
+            *SESSION.lock().unwrap() = super::super::recording_session::Lifecycle::new();
+            DISCARD_RECONCILED.store(false, Ordering::SeqCst);
+            let root = tempfile::tempdir().unwrap(); let app = mock_app(root.path()).await;
+            let folder = root.path().join("cancelled");
+            let (_, operation) = discard_seed(&folder);
+            let entered = Arc::new(tokio::sync::Notify::new()); let outer_entered = entered.clone();
+            let release = Arc::new(tokio::sync::Notify::new()); let child_release = release.clone();
+            let done = Arc::new(tokio::sync::Notify::new()); let child_done = done.clone();
+            let late = folder.join("transcripts.json");
+            let task = tokio::spawn(async move {
+                // Model an outer task failing after spawning a file-writing child.
+                tokio::spawn(async move {
+                    child_release.notified().await;
+                    std::fs::write(late, b"detached synthetic writer").unwrap();
+                    child_done.notify_one();
+                });
+                outer_entered.notify_one();
+                if cancel { std::future::pending::<()>().await; }
+                panic!("synthetic outer dispatcher failure");
+                #[allow(unreachable_code)] Ok(())
+            });
+            entered.notified().await;
+            if cancel { task.abort(); }
+            *TRANSCRIPTION_TASK.lock().unwrap() = Some(task);
+            let state = app.state::<crate::state::AppState>(); let pool = state.db_manager.pool();
+            for _ in 0..2 {
+                assert_eq!(execute_discard_with_timeout(&app, pool, std::time::Duration::from_secs(1)).await.unwrap_err(), "transcription_writer_unproven_until_restart");
+                assert!(folder.join("metadata.json").exists()); assert!(folder.join("transcripts.json").exists());
+                assert_eq!(sqlx::query_scalar::<_, i64>("SELECT writers_stopped FROM recording_discard_intents WHERE operation_id=?").bind(&operation).fetch_one(pool).await.unwrap(), 0);
+            }
+            release.notify_one(); done.notified().await;
+            assert_eq!(std::fs::read(folder.join("transcripts.json")).unwrap(), b"detached synthetic writer");
+            assert!(execute_discard(&app, pool).await.is_err());
+            assert!(folder.join("metadata.json").exists());
+            // A real restart removes all old process workers. Simulate it only
+            // after the synthetic detached writer has actually exited.
+            *SESSION.lock().unwrap() = super::super::recording_session::Lifecycle::new();
+            RECORDING_MANAGER.lock().unwrap().take(); IS_RECORDING.store(false, Ordering::SeqCst);
+            let replay = autorecord_reconcile_cleanup_v1(app.clone()).await.unwrap();
+            assert_eq!(replay.pending_ack.unwrap().payload.operation_id, operation);
+            assert!(!folder.exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn discard_command_restart_after_each_native_cleanup_proof_is_idempotent() {
+        let _serial = super::super::common::LEGACY_TEST_ENGINE_LOCK.lock().await;
+        let _restore = Restore::capture();
+        for layer in ["writers_stopped", "native_artifacts", "meeting_db", "native_recovery"] {
+            *SESSION.lock().unwrap() = super::super::recording_session::Lifecycle::new();
+            DISCARD_RECONCILED.store(false, Ordering::SeqCst);
+            let root = tempfile::tempdir().unwrap(); let app = mock_app(root.path()).await;
+            let folder = root.path().join("cancelled");
+            let (reference, operation) = discard_seed(&folder);
+            let state = app.state::<crate::state::AppState>(); let pool = state.db_manager.pool();
+            let statement = format!("CREATE TRIGGER synthetic_proof_failure BEFORE UPDATE OF {layer} ON recording_discard_intents BEGIN SELECT RAISE(ABORT, 'synthetic'); END");
+            sqlx::query(&statement).execute(pool).await.unwrap();
+            assert!(dispatch_discard(&app).await.is_err());
+            sqlx::query("DROP TRIGGER synthetic_proof_failure").execute(pool).await.unwrap();
+            // Simulate the new process: no surviving capture/writers or clocks.
+            *SESSION.lock().unwrap() = super::super::recording_session::Lifecycle::new();
+            RECORDING_MANAGER.lock().unwrap().take(); IS_RECORDING.store(false, Ordering::SeqCst);
+            let snapshot = autorecord_reconcile_cleanup_v1(app.clone()).await.unwrap();
+            assert_eq!(snapshot.phase, "cleanup_pending"); assert_eq!(snapshot.capture_confirmed_at_ms, None);
+            assert_eq!(snapshot.session, Some(reference));
+            assert_eq!(snapshot.pending_ack.unwrap().payload.operation_id, operation);
+            assert!(!folder.exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn actual_ack_requires_matching_committed_meeting_before_releasing_session() {
+        let _serial = super::super::common::LEGACY_TEST_ENGINE_LOCK.lock().await;
+        let _restore = Restore::capture();
+        let root = tempfile::tempdir().unwrap();
+        let app = mock_app(root.path()).await;
+        let submitted = Arc::new(Mutex::new(Vec::<crate::notifications::types::Notification>::new()));
+        let captured = submitted.clone();
+        *SAVED_NOTIFICATION_OBSERVER.lock().unwrap() = Some(Arc::new(move |notification| captured.lock().unwrap().push(notification)));
+        struct ClearObserver;
+        impl Drop for ClearObserver { fn drop(&mut self) { *SAVED_NOTIFICATION_OBSERVER.lock().unwrap() = None; } }
+        let _clear = ClearObserver;
+        let snapshot = {
+            let mut lifecycle = SESSION.lock().unwrap();
+            let reference = lifecycle.reserve(super::super::recording_session::StartRoute::OrdinaryUi).unwrap();
+            lifecycle.confirm(&reference);
+            lifecycle.stopping();
+            lifecycle.require_save(None, "Synthetic ack proof".into(), vec![]);
+            lifecycle.snapshot()
+        };
+        let reference = snapshot.session.clone().unwrap();
+        let operation_id = snapshot.pending_ack.as_ref().unwrap().payload.operation_id.clone();
+        let ack = |meeting_id: String| super::super::recording_session::Ack {
+            version: 1, runtime_id: snapshot.runtime_id.clone(), session: reference.clone(),
+            operation_id: operation_id.clone(), layer: "meeting_db".into(), outcome: "complete".into(),
+            meeting_id: Some(meeting_id), error_code: None,
+        };
+        let state = app.state::<crate::state::AppState>();
+        let unrelated = crate::database::repositories::transcript::TranscriptsRepository::save_transcript(
+            state.db_manager.pool(), "Other synthetic meeting", &[], None, Some("other-session")
+        ).await.unwrap();
+        for meeting_id in ["nonexistent-meeting".to_string(), unrelated] {
+            assert_eq!(autorecord_ack_v1(app.clone(), ack(meeting_id)).await.unwrap_err(), "unconfirmed_meeting_commit");
+            assert_eq!(autorecord_snapshot_v1().await.phase, "finalizing_save");
+            assert!(StartReservation::new(super::super::recording_session::StartRoute::OrdinaryUi).is_err());
+        }
+        let committed = crate::database::repositories::transcript::TranscriptsRepository::save_transcript(
+            state.db_manager.pool(), "Synthetic ack proof", &[], None, Some(&reference.session_id)
+        ).await.unwrap();
+        assert!(submitted.lock().unwrap().is_empty());
+        autorecord_ack_v1(app.clone(), ack(committed.clone())).await.unwrap();
+        autorecord_ack_v1(app.clone(), ack(committed.clone())).await.unwrap();
+        let notifications = submitted.lock().unwrap();
+        assert_eq!(notifications.len(), 1);
+        assert_eq!(notifications[0].body, "Recording saved");
+        assert_eq!(notifications[0].actions.len(), 1);
+        assert_eq!(notifications[0].actions[0].id, format!("meetily:open:{}", committed));
+        drop(notifications);
+        assert_eq!(autorecord_snapshot_v1().await.phase, "idle");
+        assert!(StartReservation::new(super::super::recording_session::StartRoute::OrdinaryUi).is_ok());
+    }
+
+    #[tokio::test]
+    async fn actual_stop_timeout_retains_operation_rejects_both_starts_and_retry_saves_final_segment(
+    ) {
+        let _serial = super::super::common::LEGACY_TEST_ENGINE_LOCK.lock().await;
+        let _restore = Restore::capture();
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("meeting");
+        std::fs::create_dir(&folder).unwrap();
+        let app = mock_app(root.path()).await;
+        let errors = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let copy = errors.clone();
+        app.listen("transcription-error", move |event| {
+            copy.lock()
+                .unwrap()
+                .push(serde_json::from_str(event.payload()).unwrap());
+        });
+        let stopped = Arc::new(AtomicBool::new(false));
+        let copy = stopped.clone();
+        app.listen("recording-stopped", move |_| {
+            copy.store(true, Ordering::SeqCst);
+        });
+        let provider = seed(&folder, 2, app.clone());
+        let before_stop = autorecord_snapshot_v1().await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            provider.entered.notified(),
+        )
+        .await
+        .unwrap();
+        let guard = StoppingGuard::new().unwrap();
+        assert!(stop_recording_with_timeout(
+            app.clone(),
+            args(),
+            std::time::Duration::from_millis(10)
+        )
+        .await
+        .unwrap_err()
+        .contains("already in progress"));
+        assert!(RECORDING_MANAGER.lock().unwrap().is_some());
+        drop(guard);
+        let error =
+            stop_recording_with_timeout(app.clone(), args(), std::time::Duration::from_millis(10))
+                .await
+                .unwrap_err();
+        assert!(error.contains("timed out"));
+        let pending = autorecord_snapshot_v1().await;
+        assert_eq!(pending.session, before_stop.session);
+        assert_eq!(pending.origin, before_stop.origin);
+        assert_eq!(pending.phase, "retryable_save_failure");
+        assert!(is_recording().await);
+        let pending_session = RECORDING_MANAGER
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .get_state()
+            .clone();
+        assert!(!pending_session.is_recording());
+        assert!(
+            !session_live(&pending_session),
+            "pending drain must not reopen capture through mic fallback"
+        );
+        assert!(RECORDING_MANAGER.lock().unwrap().is_some());
+        assert!(TRANSCRIPTION_TASK.lock().unwrap().is_some());
+        assert!(RECORDING_ENGINE.lock().unwrap().is_some());
+        assert!(!stopped.load(Ordering::SeqCst));
+        assert_eq!(
+            json(&folder, "transcripts.json")["segments"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(errors
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| event["provider"] == "gigaam" && event["phase"] == "shutdown"));
+        assert!(start_recording_with_meeting_name(app.clone(), None)
+            .await
+            .unwrap_err()
+            .contains("already in progress"));
+        assert!(
+            start_recording_with_devices_and_meeting(app.clone(), None, None, None)
+                .await
+                .unwrap_err()
+                .contains("already in progress")
+        );
+        SettingsRepository::save_transcript_config(
+            app.state::<crate::state::AppState>().db_manager.pool(),
+            "localWhisper",
+            "tiny",
+        )
+        .await
+        .unwrap();
+        *crate::LANGUAGE_PREFERENCE.lock().unwrap() = "en".into();
+        provider.release.notify_one();
+        stop_recording_with_timeout(app.clone(), args(), std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(!is_recording().await);
+        assert!(stopped.load(Ordering::SeqCst));
+        let json = json(&folder, "transcripts.json");
+        assert_eq!(json["segments"].as_array().unwrap().len(), 2);
+        assert!(json["segments"][1].get("confidence").is_none());
+        let metadata = self::json(&folder, "metadata.json");
+        assert_eq!(metadata["transcription_model"], "v3_ctc");
+        assert_eq!(metadata["transcription_language"], "ru");
+    }
+
+    #[tokio::test]
+    async fn actual_stop_inference_and_join_errors_save_partial_without_completed() {
+        let _serial = super::super::common::LEGACY_TEST_ENGINE_LOCK.lock().await;
+        let _restore = Restore::capture();
+        for mode in [1, 3] {
+            let root = tempfile::tempdir().unwrap();
+            let folder = root.path().join("meeting");
+            std::fs::create_dir(&folder).unwrap();
+            let app = mock_app(root.path()).await;
+            let stopped = Arc::new(AtomicBool::new(false));
+            let copy = stopped.clone();
+            app.listen("recording-stopped", move |_| {
+                copy.store(true, Ordering::SeqCst);
+            });
+            let errors = Arc::new(Mutex::new(Vec::new()));
+            let error_events = errors.clone();
+            app.listen("transcription-error", move |event| {
+                error_events
+                    .lock()
+                    .unwrap()
+                    .push(serde_json::from_str::<serde_json::Value>(event.payload()).unwrap());
+            });
+            seed(&folder, mode, app.clone());
+            let error = stop_recording_with_timeout(app, args(), std::time::Duration::from_secs(5))
+                .await
+                .unwrap_err();
+            assert!(error.contains("transcription failed"));
+            let events = errors.lock().unwrap();
+            let shutdown = events
+                .iter()
+                .find(|event| event["phase"] == "shutdown")
+                .unwrap();
+            assert!(shutdown["userMessage"]
+                .as_str()
+                .unwrap()
+                .contains("saved locally"));
+            assert!(shutdown["folder_path"].as_str().is_some());
+            assert!(!is_recording().await);
+            assert!(!stopped.load(Ordering::SeqCst));
+            assert_eq!(json(&folder, "metadata.json")["status"], "error");
+            assert_eq!(
+                json(&folder, "transcripts.json")["segments"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn actual_stop_save_failure_retry_preserves_failed_transcription_outcome() {
+        let _serial = super::super::common::LEGACY_TEST_ENGINE_LOCK.lock().await;
+        let _restore = Restore::capture();
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("meeting");
+        std::fs::create_dir(&folder).unwrap();
+        let app = mock_app(root.path()).await;
+        let provider = seed(&folder, 1, app.clone());
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            provider.entered.notified(),
+        )
+        .await
+        .unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert!(stop_recording_with_timeout(
+            app.clone(),
+            args(),
+            std::time::Duration::from_secs(5)
+        )
+        .await
+        .unwrap_err()
+        .contains("save failed"));
+        assert!(is_recording().await);
+        assert!(RECORDING_MANAGER.lock().unwrap().is_some());
+        assert!(RECORDING_ENGINE.lock().unwrap().is_some());
+        std::fs::create_dir(&folder).unwrap();
+        assert!(
+            stop_recording_with_timeout(app, args(), std::time::Duration::from_secs(5))
+                .await
+                .unwrap_err()
+                .contains("controlled command failure")
+        );
+        assert!(!is_recording().await);
+        assert_eq!(json(&folder, "metadata.json")["status"], "error");
+        assert_eq!(
+            json(&folder, "transcripts.json")["segments"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn autorec24_end_stop_uses_full_native_save_and_database_ack() {
+        use super::super::recording_session::{EndEffect,Ack};
+        let _serial=super::super::common::LEGACY_TEST_ENGINE_LOCK.lock().await;
+        let _restore=Restore::capture();
+        for automatic in [true,false] {
+            let root=tempfile::tempdir().unwrap();let folder=root.path().join("meeting");std::fs::create_dir(&folder).unwrap();
+            let app=mock_app(root.path()).await;seed(&folder,0,app.clone());
+            let effect=SESSION.lock().unwrap().prepare_end_test(automatic);
+            let effect=match effect {
+                EndEffect::Prompt{stop_nonce,..}=>{
+                    assert!(!automatic);assert!(SESSION.lock().unwrap().activate_notification_at(&stop_nonce,22000).unwrap().is_some());
+                    assert!(IS_RECORDING.load(Ordering::SeqCst));SESSION.lock().unwrap().end_test_effect().unwrap()
+                },effect=>effect,
+            };
+            let EndEffect::Stop{expected,attempt_id}=effect else {panic!("expected end stop")};
+            SESSION.lock().unwrap().end_dispatch_failed(&expected,&attempt_id);
+            let task=dispatch_end_policy_with_clock(&app,Some(22000)).await.expect("shared dispatcher schedules Stop");
+            task.await.unwrap();
+            assert!(!IS_RECORDING.load(Ordering::SeqCst));
+            let snapshot=autorecord_snapshot_v1().await;assert_eq!(snapshot.phase,"finalizing_save");
+            assert!(snapshot.last_outcome.as_ref().is_none_or(|o|Some(&o.session)!=snapshot.session.as_ref() || o.outcome!="saved"));
+            let pending=snapshot.pending_ack.unwrap();assert!(pending.payload.native_saved);
+            assert_eq!(json(&folder,"transcripts.json")["segments"].as_array().unwrap().len(),2);
+            let reference=snapshot.session.unwrap();
+            let state=app.state::<crate::state::AppState>();
+            let committed=crate::database::repositories::transcript::TranscriptsRepository::save_transcript(state.db_manager.pool(),"Synthetic end save",&[],None,Some(&reference.session_id)).await.unwrap();
+            autorecord_ack_v1(app.clone(),Ack{version:1,runtime_id:snapshot.runtime_id,session:reference,operation_id:pending.payload.operation_id,layer:"meeting_db".into(),outcome:"complete".into(),meeting_id:Some(committed),error_code:None}).await.unwrap();
+            assert_eq!(autorecord_snapshot_v1().await.last_outcome.unwrap().outcome,"saved");
+        }
+    }
+    #[tokio::test]
+    async fn autorec24_continue_activation_prevents_shared_dispatch_without_touching_capture(){
+        use super::super::recording_session::EndEffect;
+        let _serial=super::super::common::LEGACY_TEST_ENGINE_LOCK.lock().await;let _restore=Restore::capture();
+        let root=tempfile::tempdir().unwrap();let folder=root.path().join("meeting");std::fs::create_dir(&folder).unwrap();
+        let app=mock_app(root.path()).await;seed(&folder,0,app.clone());
+        let EndEffect::Prompt{continue_nonce,..}=SESSION.lock().unwrap().prepare_end_test(false) else {panic!("prompt")};
+        assert!(SESSION.lock().unwrap().activate_notification_at(&continue_nonce,22000).unwrap().is_some());
+        assert!(dispatch_end_policy_with_clock(&app,Some(22000)).await.is_none());
+        assert!(IS_RECORDING.load(Ordering::SeqCst));assert!(RECORDING_MANAGER.lock().unwrap().is_some());
+        stop_recording_with_timeout(app,args(),std::time::Duration::from_secs(5)).await.unwrap();
+    }
+    #[tokio::test]
+    async fn autorec24_reset_and_replacement_reject_delayed_stop_before_capture() {
+        use super::super::recording_session::{EndEffect,StartRoute};
+        let _serial=super::super::common::LEGACY_TEST_ENGINE_LOCK.lock().await;let _restore=Restore::capture();
+        let root=tempfile::tempdir().unwrap();let folder=root.path().join("meeting");std::fs::create_dir(&folder).unwrap();
+        let app=mock_app(root.path()).await;seed(&folder,0,app.clone());
+        let EndEffect::Stop{expected,attempt_id}=SESSION.lock().unwrap().prepare_end_test(true) else {panic!("end stop")};
+        SESSION.lock().unwrap().end_dispatch_failed(&expected,&attempt_id);
+        let engine=super::super::common::acquire_engine_lifecycle_lock().await;
+        let task=dispatch_end_policy_with_clock(&app,Some(22000)).await.unwrap();
+        let a=SESSION.lock().unwrap().speech_authority().unwrap();SESSION.lock().unwrap().speech_reset_at(&a,"continue",22001);
+        drop(engine);task.await.unwrap();
+        assert!(IS_RECORDING.load(Ordering::SeqCst));assert!(RECORDING_MANAGER.lock().unwrap().is_some());
+        {let mut l=SESSION.lock().unwrap();l.finish(&expected.session);let next=l.reserve(StartRoute::OrdinaryUi).unwrap();l.confirm(&next);}
+        let checked=expected.clone();
+        assert!(stop_recording_expected_checked(app.clone(),args(),std::time::Duration::from_secs(5),Some(expected),move||SESSION.lock().unwrap().claim_end_stop_at(&checked,&attempt_id,22001)).await.is_err());
+        assert!(IS_RECORDING.load(Ordering::SeqCst));assert!(RECORDING_MANAGER.lock().unwrap().is_some());
+        stop_recording_with_timeout(app,args(),std::time::Duration::from_secs(5)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hotkey_checked_stop_rejects_rebound_epoch_before_touching_capture() {
+        use crate::hotkeys::{CommandTarget, NativeCommands};
+        let _serial = super::super::common::LEGACY_TEST_ENGINE_LOCK.lock().await;
+        let _restore = Restore::capture();
+        let root = tempfile::tempdir().unwrap(); let folder = root.path().join("meeting");
+        std::fs::create_dir(&folder).unwrap(); let app = mock_app(root.path()).await;
+        seed(&folder, 0, app.clone());
+        let before = autorecord_snapshot_v1().await;
+        let expected = super::super::recording_session::ExpectedSession { runtime_id: before.runtime_id.clone(), session: before.session.clone().unwrap() };
+        let epoch = Arc::new(std::sync::atomic::AtomicU64::new(2));
+        let target = NativeCommands(app.clone());
+        assert!(target.stop(expected.clone(), epoch.clone(), 1).await.is_err());
+        assert_eq!(autorecord_snapshot_v1().await.session, before.session);
+        assert!(IS_RECORDING.load(Ordering::SeqCst));
+        target.stop(expected, epoch, 2).await.unwrap();
+        assert!(!IS_RECORDING.load(Ordering::SeqCst));
+        assert!(autorecord_snapshot_v1().await.pending_ack.is_some());
+    }
+
+    #[tokio::test]
+    async fn stale_expected_stop_keeps_current_manager_untouched() {
+        let _serial = super::super::common::LEGACY_TEST_ENGINE_LOCK.lock().await;
+        let _restore = Restore::capture();
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("meeting");
+        std::fs::create_dir(&folder).unwrap();
+        let app = mock_app(root.path()).await;
+        seed(&folder, 0, app.clone());
+        let state = RECORDING_MANAGER
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .get_state()
+            .clone();
+        let snapshot = autorecord_snapshot_v1().await;
+        let mut reference = snapshot.session.unwrap();
+        reference.generation = "0".into();
+        let error = stop_recording_expected(
+            app.clone(),
+            args(),
+            std::time::Duration::from_secs(5),
+            Some(super::super::recording_session::ExpectedSession {
+                runtime_id: snapshot.runtime_id,
+                session: reference,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, "stale_session");
+        assert!(Arc::ptr_eq(
+            RECORDING_MANAGER
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .get_state(),
+            &state
+        ));
+        assert!(state.is_recording());
+        stop_recording_with_timeout(app, args(), std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn actual_starts_reject_invalid_gigaam_config_before_capture() {
+        let _serial = super::super::common::LEGACY_TEST_ENGINE_LOCK.lock().await;
+        let _restore = Restore::capture();
+        let root = tempfile::tempdir().unwrap();
+        let app = mock_app(root.path()).await;
+        SettingsRepository::save_transcript_config(
+            app.state::<crate::state::AppState>().db_manager.pool(),
+            "gigaam",
+            "invalid-model",
+        )
+        .await
+        .unwrap();
+        let first = start_recording_with_meeting_name(app.clone(), None)
+            .await
+            .unwrap_err();
+        let second = start_recording_with_devices_and_meeting(app, None, None, None)
+            .await
+            .unwrap_err();
+        assert!(first.contains("Unsupported GigaAM model ID"), "{first}");
+        assert!(second.contains("Unsupported GigaAM model ID"), "{second}");
+        assert_eq!(autorecord_snapshot_v1().await.phase, "idle");
+        assert!(autorecord_snapshot_v1().await.session.is_none());
+        assert!(!is_recording().await);
+        assert!(RECORDING_MANAGER.lock().unwrap().is_none());
+        assert!(TRANSCRIPTION_TASK.lock().unwrap().is_none());
+    }
+}
+
+pub(crate) fn farewell_observe(segment:&super::farewell::LiveSegment,id:u64,text:&str){
+    let snapshot=SESSION.lock().unwrap().farewell_observe(segment,id,text);emit_speech(snapshot);
+}
+
+// Synthetic package tests share the existing legacy serialization lock before using this guard.
+#[cfg(test)]
+pub(crate) struct PackageSessionFixture(Option<super::recording_session::Lifecycle>);
+#[cfg(test)]
+impl PackageSessionFixture {
+    pub(crate) fn new()->Self {
+        let mut owner=super::recording_session::Lifecycle::new();
+        let reference=owner.reserve(super::recording_session::StartRoute::OrdinaryUi).unwrap();owner.confirm(&reference);
+        Self(Some(std::mem::replace(&mut *SESSION.lock().unwrap(),owner)))
+    }
+    pub(crate) fn authority(&self)->super::speech_coverage::Authority{SESSION.lock().unwrap().speech_authority().unwrap()}
+    pub(crate) fn snapshot(&self)->super::recording_session::Snapshot{SESSION.lock().unwrap().snapshot()}
+    pub(crate) fn continue_floor(&self){let a=self.authority();SESSION.lock().unwrap().reset_speech_floor(&a);}
+}
+#[cfg(test)]
+impl Drop for PackageSessionFixture {fn drop(&mut self){*SESSION.lock().unwrap()=self.0.take().unwrap();}}

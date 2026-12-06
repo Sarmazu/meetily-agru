@@ -1,7 +1,8 @@
 {
     "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
-    "productName": "meetily",
-    "version": "0.5.0",
+    "productName": "Meetily-agru",
+    "mainBinaryName": "meetily",
+    "version": "0.5.2",
     "identifier": "com.meetily.ai",
     "build": {
         "frontendDist": "../out",
@@ -12,7 +13,7 @@
     "app": {
         "windows": [
             {
-                "title": "meetily",
+                "title": "Meetily-agru",
                 "width": 1100,
                 "height": 700,
                 "preventOverflow": true,
@@ -94,7 +95,7 @@
             "app",
             "dmg"
         ],
-        "createUpdaterArtifacts": true,
+        "createUpdaterArtifacts": false,
         "icon": [
             "icons/icon.png",
             "icons/icon_512x512.png",
@@ -114,7 +115,11 @@
         ],
         "linux": {
             "deb": {
-                "depends": ["libvulkan1", "libpulse0", "libasound2"]
+                "depends": [
+                    "libvulkan1",
+                    "libpulse0",
+                    "libasound2"
+                ]
             }
         },
         "macOS": {
@@ -123,14 +128,26 @@
             "hardenedRuntime": true
         },
         "windows": {
-            "signCommand": "powershell -ExecutionPolicy Bypass -File scripts/sign-windows.ps1 -FilePath %1"
+            "signCommand": "powershell -ExecutionPolicy Bypass -File scripts/sign-windows.ps1 -FilePath %1",
+            "nsis": {
+                "installerHooks": "windows/notification-hooks.nsh"
+            },
+            "wix": {
+                "upgradeCode": "293c4b6a-4aa1-5ef8-9cfd-823fc6139987",
+                "fragmentPaths": [
+                    "windows/notifications.wxs"
+                ],
+                "componentRefs": [
+                    "MeetilyToastRegistration"
+                ]
+            }
         }
     },
     "plugins": {
         "updater": {
-            "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEVDQTYzMUQ3ODc5N0M4MkEKUldRcXlKZUgxekdtN09DRkVWSHNpZlJseEVOUmpNd1dDSTNaLzZ3MXJGTnY3WW1pdnlOYjBpbkIK",
+            "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEQzODU5MzFEMTQ4N0U2RDcKUldUWDVvY1VIWk9GMDNyWnF3ZXY0TVVVaG0vZCtybDhxUnVXZWpoa2tyL3VveTRUbWpPazJKdnMK",
             "endpoints": [
-                "https://github.com/Zackriya-Solutions/meeting-minutes/releases/latest/download/latest.json"
+                "https://github.com/Sarmazu/meetily-agru/releases/latest/download/latest.json"
             ]
         }
     }

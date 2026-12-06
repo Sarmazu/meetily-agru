@@ -269,9 +269,10 @@ impl AudioDeviceMonitor {
         info!("Stopping device monitor");
         self.stop_signal.notify_one();
 
-        if let Some(handle) = self.monitor_handle.take() {
+        if let Some(handle) = self.monitor_handle.as_mut() {
             let _ = handle.await;
         }
+        self.monitor_handle.take();
 
         info!("Device monitor stopped");
     }
@@ -443,6 +444,19 @@ impl Drop for AudioDeviceMonitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn discard_monitor_timeout_retains_the_join_for_retry() {
+        let (mut monitor, _) = AudioDeviceMonitor::new();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let gate = release.clone();
+        monitor.monitor_handle = Some(tokio::spawn(async move { gate.notified().await; }));
+        assert!(tokio::time::timeout(Duration::from_millis(5), monitor.stop_monitoring()).await.is_err());
+        assert!(monitor.monitor_handle.is_some());
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(1), monitor.stop_monitoring()).await.unwrap();
+        assert!(monitor.monitor_handle.is_none());
+    }
 
     #[test]
     fn test_bluetooth_detection() {

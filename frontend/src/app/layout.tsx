@@ -16,11 +16,11 @@ import { RecordingStateProvider } from '@/contexts/RecordingStateContext'
 import { OllamaDownloadProvider } from '@/contexts/OllamaDownloadContext'
 import { TranscriptProvider } from '@/contexts/TranscriptContext'
 import { ConfigProvider, useConfig } from '@/contexts/ConfigContext'
+import { UpdateCheckProvider } from '@/components/UpdateCheckProvider'
 import { OnboardingProvider } from '@/contexts/OnboardingContext'
 import { OnboardingFlow } from '@/components/onboarding'
 import { loadBetaFeatures } from '@/types/betaFeatures'
 import { DownloadProgressToastProvider } from '@/components/shared/DownloadProgressToast'
-import { UpdateCheckProvider } from '@/components/UpdateCheckProvider'
 import { RecordingPostProcessingProvider } from '@/contexts/RecordingPostProcessingProvider'
 import { ImportAudioDialog, ImportDropOverlay } from '@/components/ImportAudio'
 import { ImportDialogProvider } from '@/contexts/ImportDialogContext'
@@ -70,6 +70,38 @@ export default function RootLayout({
 }) {
   const [showOnboarding, setShowOnboarding] = useState(false)
   const [onboardingCompleted, setOnboardingCompleted] = useState(false)
+
+  useEffect(() => {
+    if (!onboardingCompleted || !/Windows/i.test(navigator.userAgent)) return;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout>;
+    let lastPath: string | null | undefined;
+    const poll = async () => {
+      let path: string | null = null;
+      try {
+        const stored = JSON.parse(localStorage.getItem('meetingAutoRecordPreferences') ?? 'null');
+        if (stored?.mode === 'offer' && typeof stored.application?.path === 'string' &&
+            /\\Zoom\.exe$/i.test(stored.application.path)) path = stored.application.path;
+      } catch {
+        // Unreadable preferences leave monitoring disabled.
+      }
+      try {
+        if (path || path !== lastPath) {
+          await invoke('poll_zoom_recording_offer', { path });
+          lastPath = path;
+        }
+      } catch {
+        // A transient OS notification failure does not affect recording.
+      } finally {
+        if (active) timer = setTimeout(poll, 2000);
+      }
+    };
+    void poll();
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [onboardingCompleted]);
 
   // Import audio state
   const [showDropOverlay, setShowDropOverlay] = useState(false)

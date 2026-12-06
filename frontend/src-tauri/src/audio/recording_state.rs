@@ -14,6 +14,8 @@ pub enum DeviceType {
     System,
 }
 
+pub(crate) enum PipelineInput { Audio(AudioChunk), Source(super::speech_coverage::SourceFrame) }
+
 /// Audio chunk with metadata for processing
 #[derive(Debug, Clone)]
 pub struct AudioChunk {
@@ -21,6 +23,8 @@ pub struct AudioChunk {
     pub sample_rate: u32,
     pub timestamp: f64,
     pub chunk_id: u64,
+    pub(crate) source_span: Option<super::farewell::SampleSpan>,
+    pub(crate) live_transcript: Option<super::farewell::LiveSegment>,
     pub device_type: DeviceType,
 }
 
@@ -110,7 +114,8 @@ pub struct RecordingState {
     system_device: Mutex<Option<Arc<AudioDevice>>>,
 
     // Audio pipeline
-    audio_sender: Mutex<Option<mpsc::UnboundedSender<AudioChunk>>>,
+    audio_sender: Mutex<Option<mpsc::UnboundedSender<PipelineInput>>>,
+    source_pending: Arc<std::sync::atomic::AtomicUsize>,
 
     // Memory optimization
     buffer_pool: AudioBufferPool,
@@ -141,6 +146,7 @@ impl RecordingState {
             microphone_device: Mutex::new(None),
             system_device: Mutex::new(None),
             audio_sender: Mutex::new(None),
+            source_pending: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             buffer_pool: AudioBufferPool::new(16, 48000), // Pool of 16 buffers with 48kHz samples capacity
             error_count: AtomicU32::new(0),
             recoverable_error_count: AtomicU32::new(0),
@@ -186,6 +192,7 @@ impl RecordingState {
             return Err(anyhow::anyhow!("Recording is already paused"));
         }
 
+        super::recording_commands::speech_reset(super::recording_commands::speech_authority().as_ref(),"capture_gap");
         self.is_paused.store(true, Ordering::SeqCst);
         *self.pause_start.lock().unwrap() = Some(Instant::now());
         log::info!("Recording paused");
@@ -241,8 +248,19 @@ impl RecordingState {
     }
 
     // Audio pipeline management
-    pub fn set_audio_sender(&self, sender: mpsc::UnboundedSender<AudioChunk>) {
+    pub(crate) fn set_audio_sender(&self, sender: mpsc::UnboundedSender<PipelineInput>) {
         *self.audio_sender.lock().unwrap() = Some(sender);
+    }
+
+    pub(crate) fn send_source_frame(&self, mut frame: super::speech_coverage::SourceFrame) {
+        if !self.is_recording() || self.is_paused() { return; }
+        if let Some(sender)=self.audio_sender.lock().unwrap().as_ref() {
+            // Observation transport cannot create an unbounded second backlog. Missing
+            // packets are detected by the sample-clock adapter and freshness gate.
+            if let Some(permit)=super::speech_coverage::PendingSource::acquire(&self.source_pending) {
+                frame.permit=Some(permit);let _=sender.send(PipelineInput::Source(frame));
+            }
+        }
     }
 
     pub fn send_audio_chunk(&self, chunk: AudioChunk) -> Result<()> {
@@ -252,7 +270,7 @@ impl RecordingState {
         }
 
         if let Some(sender) = self.audio_sender.lock().unwrap().as_ref() {
-            sender.send(chunk).map_err(|_| anyhow::anyhow!("Failed to send audio chunk"))?;
+            sender.send(PipelineInput::Audio(chunk)).map_err(|_| anyhow::anyhow!("Failed to send audio chunk"))?;
 
             // Update statistics
             let mut stats = self.stats.lock().unwrap();
@@ -417,6 +435,7 @@ impl Default for RecordingState {
             microphone_device: Mutex::new(None),
             system_device: Mutex::new(None),
             audio_sender: Mutex::new(None),
+            source_pending: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             buffer_pool: AudioBufferPool::new(16, 48000), // Pool of 16 buffers with 48kHz samples capacity
             error_count: AtomicU32::new(0),
             recoverable_error_count: AtomicU32::new(0),
@@ -451,6 +470,8 @@ mod linux_capture_error_tests {
             sample_rate: 48_000,
             timestamp: 1.0,
             chunk_id: 1,
+            source_span: None,
+            live_transcript: None,
             device_type: DeviceType::Microphone,
         }
     }
@@ -482,7 +503,10 @@ mod linux_capture_error_tests {
             ));
             assert_eq!(callbacks.load(Ordering::SeqCst), index + 1);
             state.send_audio_chunk(audio_chunk()).unwrap();
-            assert_eq!(receiver.try_recv().unwrap().data, vec![0.25, -0.25]);
+            let PipelineInput::Audio(chunk) = receiver.try_recv().unwrap() else {
+                panic!("Expected a captured audio chunk");
+            };
+            assert_eq!(chunk.data, vec![0.25, -0.25]);
         }
     }
 
@@ -511,7 +535,10 @@ mod linux_capture_error_tests {
                 Some(AudioError::LinuxCapture(_))
             ));
             state.send_audio_chunk(audio_chunk()).unwrap();
-            assert_eq!(receiver.try_recv().unwrap().data, vec![0.25, -0.25]);
+            let PipelineInput::Audio(chunk) = receiver.try_recv().unwrap() else {
+                panic!("Expected a captured audio chunk");
+            };
+            assert_eq!(chunk.data, vec![0.25, -0.25]);
         }
 
         state.report_error(AudioError::ProcessingFailed);

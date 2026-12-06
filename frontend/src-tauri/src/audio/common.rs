@@ -48,7 +48,9 @@ pub(crate) async fn unload_engine_after_batch(use_parakeet: bool) {
 
 /// Create transcript segments from transcription results.
 /// Each tuple is (text, start_ms, end_ms) from VAD timestamps.
-pub(crate) fn create_transcript_segments(transcripts: &[(String, f64, f64)]) -> Vec<TranscriptSegment> {
+pub(crate) fn create_transcript_segments(
+    transcripts: &[(String, f64, f64)],
+) -> Vec<TranscriptSegment> {
     transcripts
         .iter()
         .map(|(text, start_ms, end_ms)| {
@@ -126,8 +128,8 @@ pub(crate) fn split_segment_at_silence(
         return vec![segment.clone()];
     }
 
-    let ms_per_sample = (segment.end_timestamp_ms - segment.start_timestamp_ms)
-        / segment.samples.len() as f64;
+    let ms_per_sample =
+        (segment.end_timestamp_ms - segment.start_timestamp_ms) / segment.samples.len() as f64;
     let mut result = Vec::new();
     let mut pos = 0usize;
 
@@ -139,6 +141,8 @@ pub(crate) fn split_segment_at_silence(
             let chunk_start_ms = segment.start_timestamp_ms + (pos as f64 * ms_per_sample);
             let chunk_end_ms = segment.end_timestamp_ms;
             result.push(crate::audio::vad::SpeechSegment {
+                start_sample: segment.start_sample + pos as u64,
+                end_sample: segment.end_sample,
                 samples: chunk_samples,
                 start_timestamp_ms: chunk_start_ms,
                 end_timestamp_ms: chunk_end_ms,
@@ -197,6 +201,8 @@ pub(crate) fn split_segment_at_silence(
         let chunk_end_ms = segment.start_timestamp_ms + (chunk_end as f64 * ms_per_sample);
 
         result.push(crate::audio::vad::SpeechSegment {
+            start_sample: segment.start_sample + pos as u64,
+            end_sample: segment.start_sample + chunk_end as u64,
             samples: chunk_samples,
             start_timestamp_ms: chunk_start_ms,
             end_timestamp_ms: chunk_end_ms,
@@ -234,3 +240,69 @@ mod tests {
         waiter.await.unwrap();
     }
 }
+
+/// Capture the operation-owned selection before any background work. Only an
+/// omitted GigaAM model consults settings; explicit models never depend on them.
+pub(crate) async fn capture_gigaam_selection<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    provider: Option<&str>,
+    model: Option<&str>,
+    language: Option<&str>,
+) -> anyhow::Result<Option<crate::gigaam_engine::provider::GigaamSelection>> {
+    use crate::gigaam_engine::provider::GigaamSelection;
+    use tauri::Manager;
+    if provider != Some("gigaam") {
+        return Ok(None);
+    }
+    let configured;
+    let model = match model {
+        Some(model) => model,
+        None => {
+            let state = app
+                .try_state::<crate::state::AppState>()
+                .ok_or_else(|| anyhow::anyhow!("App state not available"))?;
+            configured =
+                crate::database::repositories::setting::SettingsRepository::get_transcript_config(
+                    state.db_manager.pool(),
+                )
+                .await?
+                .filter(|setting| setting.provider == "gigaam")
+                .ok_or_else(|| anyhow::anyhow!("No matching GigaAM model configured"))?;
+            &configured.model
+        }
+    };
+    let selection = GigaamSelection::capture("gigaam", model, language)?;
+    if !crate::gigaam_engine::commands::supported() {
+        anyhow::bail!("GigaAM requires Windows x64");
+    }
+    Ok(Some(selection))
+}
+
+pub(crate) async fn open_gigaam_provider<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    selection: crate::gigaam_engine::provider::GigaamSelection,
+) -> anyhow::Result<Arc<crate::gigaam_engine::provider::GigaamProvider>> {
+    use crate::gigaam_engine::{commands, provider::GigaamProvider};
+    use tauri::Manager;
+    let state = app
+        .try_state::<commands::GigaAMState>()
+        .ok_or_else(|| anyhow::anyhow!("GigaAM state not available"))?;
+    let manager = commands::manager(app, &state)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    Ok(GigaamProvider::open(manager, selection).await?)
+}
+
+/// File operations persist the outer VAD segment, never the adapter's internal
+/// pieces or a fabricated confidence. Preserve inference failures for the caller.
+pub(crate) async fn transcribe_gigaam_audio(
+    provider: &dyn crate::audio::transcription::provider::TranscriptionProvider,
+    samples: Vec<f32>,
+) -> anyhow::Result<String> {
+    Ok(provider.transcribe(samples, None).await?.text)
+}
+
+/// Serialize tests that replace or assert the legacy singleton engines.
+#[cfg(test)]
+pub(crate) static LEGACY_TEST_ENGINE_LOCK: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());

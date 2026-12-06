@@ -5,7 +5,8 @@ import { Transcript, TranscriptUpdate } from '@/types';
 import { toast } from 'sonner';
 import { useRecordingState } from './RecordingStateContext';
 import { transcriptService } from '@/services/transcriptService';
-import { recordingService } from '@/services/recordingService';
+import { listen } from '@tauri-apps/api/event';
+import { recordingService, type AutorecordSnapshot } from '@/services/recordingService';
 import { indexedDBService } from '@/services/indexedDBService';
 
 interface TranscriptContextType {
@@ -19,7 +20,7 @@ interface TranscriptContextType {
   setMeetingTitle: (title: string) => void;
   clearTranscripts: () => void;
   currentMeetingId: string | null;
-  markMeetingAsSaved: () => Promise<void>;
+  markMeetingAsSaved: (expectedSessionKey?: string) => Promise<void>;
 }
 
 const TranscriptContext = createContext<TranscriptContextType | undefined>(undefined);
@@ -28,6 +29,36 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
   const [transcripts, setTranscripts] = useState<Transcript[]>([]);
   const [meetingTitle, setMeetingTitle] = useState('+ New Call');
   const [currentMeetingId, setCurrentMeetingId] = useState<string | null>(null);
+
+  const currentMeetingIdRef = useRef(currentMeetingId);
+  const discardedSessionsRef = useRef(new Set<string>());
+  const clearBufferRef = useRef<(() => void) | null>(null);
+  useEffect(() => { currentMeetingIdRef.current = currentMeetingId; }, [currentMeetingId]);
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    const applyCleanup = (snapshot: AutorecordSnapshot) => {
+      if (disposed) return;
+      const result = snapshot.last_outcome;
+      if (result?.outcome !== 'discarded') return;
+      discardedSessionsRef.current.add(result.session.session_id);
+      if (currentMeetingIdRef.current !== result.session.session_id) return;
+      clearBufferRef.current?.();
+      currentMeetingIdRef.current = null;
+      setCurrentMeetingId(null);
+      transcriptsRef.current = [];
+      setTranscripts([]);
+      setMeetingTitle('+ New Call');
+      if (sessionStorage.getItem('indexeddb_current_meeting_id') === result.session.session_id) sessionStorage.removeItem('indexeddb_current_meeting_id');
+    };
+    void listen<AutorecordSnapshot>('autorecord_event_v1', event => applyCleanup(event.payload))
+      .then(stop => {
+        if (disposed) { stop(); return; }
+        unlisten = stop;
+        return recordingService.snapshot().then(applyCleanup);
+      }).catch(error => console.error('Cleanup UI listener unavailable:', error));
+    return () => { disposed = true; unlisten?.(); };
+  }, []);
 
   // Recording state context - provides backend-synced state
   const recordingState = useRecordingState();
@@ -92,10 +123,17 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
         await indexedDBService.init();
 
         // Listen for recording-started event
-        unlistenRecordingStarted = await recordingService.onRecordingStarted(async () => {
+        unlistenRecordingStarted = await recordingService.onRecordingStarted(async (started) => {
           try {
             // Generate unique meeting ID
-            const meetingId = `meeting-${Date.now()}`;
+            const snapshot = await recordingService.snapshot();
+            // A delayed v1 start callback must never mint legacy recovery after
+            // cancellation, nor attach itself to a different session's lifecycle.
+            if (snapshot.version === 1 && (!snapshot.session || snapshot.phase !== 'recording')) return;
+            if (started?.session && (started.session.session_id !== snapshot.session?.session_id || started.session.generation !== snapshot.session?.generation)) return;
+            const sessionKey = snapshot.session?.session_id;
+            const meetingId = sessionKey || `meeting-${Date.now()}`;
+            currentMeetingIdRef.current = meetingId;
             setCurrentMeetingId(meetingId);
 
             // Store in sessionStorage as fallback for markMeetingAsSaved
@@ -111,6 +149,7 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
             // Initialize meeting metadata in IndexedDB
             await indexedDBService.saveMeetingMetadata({
               meetingId,
+              sessionKey,
               title: effectiveTitle,
               startTime: Date.now(),
               lastUpdated: Date.now(),
@@ -118,6 +157,9 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
               savedToSQLite: false,
               folderPath: undefined // Will update shortly
             });
+
+            const latest = await recordingService.snapshot();
+            if (latest.session?.session_id !== sessionKey || (latest.version === 1 && latest.phase !== 'recording') || currentMeetingIdRef.current !== meetingId) return;
 
             // Synchronize meeting title to state (fixes tray stop title issue)
             setMeetingTitle(effectiveTitle);
@@ -185,7 +227,9 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
     let lastProcessedSequence = 0;
     let processingTimer: NodeJS.Timeout | undefined;
 
+    clearBufferRef.current = () => { transcriptBuffer.clear(); if (processingTimer) clearTimeout(processingTimer); };
     const processBufferedTranscripts = (forceFlush = false) => {
+      if (currentMeetingId && (discardedSessionsRef.current.has(currentMeetingId) || currentMeetingIdRef.current !== currentMeetingId)) { transcriptBuffer.clear(); return; }
       const sortedTranscripts: Transcript[] = [];
 
       // Process all available sequential transcripts
@@ -286,10 +330,11 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
       try {
         console.log('🔥 Setting up MAIN transcript listener during component initialization...');
         unlistenFn = await transcriptService.onTranscriptUpdate((update) => {
+          if (update.session_key && (discardedSessionsRef.current.has(update.session_key) ||
+              (currentMeetingIdRef.current && currentMeetingIdRef.current !== update.session_key))) return;
           const now = Date.now();
           console.log('🎯 MAIN LISTENER: Received transcript update:', {
             sequence_id: update.sequence_id,
-            text: update.text.substring(0, 50) + '...',
             timestamp: update.timestamp,
             is_partial: update.is_partial,
             received_at: new Date(now).toISOString(),
@@ -406,9 +451,10 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
 
   // Manual transcript update handler (for RecordingControls component)
   const addTranscript = useCallback((update: TranscriptUpdate) => {
+    if (update.session_key && (discardedSessionsRef.current.has(update.session_key) ||
+        (currentMeetingIdRef.current && currentMeetingIdRef.current !== update.session_key))) return;
     console.log('🎯 addTranscript called with:', {
       sequence_id: update.sequence_id,
-      text: update.text.substring(0, 50) + '...',
       timestamp: update.timestamp,
       is_partial: update.is_partial
     });
@@ -434,7 +480,7 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
         t => t.text === update.text && t.timestamp === update.timestamp
       );
       if (exists) {
-        console.log('🚫 Duplicate transcript detected, skipping:', update.text.substring(0, 30) + '...');
+        console.log('🚫 Duplicate transcript detected, skipping sequence:', update.sequence_id);
         return prev;
       }
 
@@ -445,7 +491,6 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
       console.log('✅ Added new transcript. New count:', sorted.length);
       console.log('📝 Latest transcript:', {
         id: newTranscript.id,
-        text: newTranscript.text.substring(0, 30) + '...',
         sequence_id: newTranscript.sequence_id
       });
 
@@ -487,9 +532,9 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
   }, []);
 
   // Mark current meeting as saved in IndexedDB
-  const markMeetingAsSaved = useCallback(async () => {
+  const markMeetingAsSaved = useCallback(async (expectedSessionKey?: string) => {
     // Try context state first, fallback to sessionStorage
-    const meetingId = currentMeetingId || sessionStorage.getItem('indexeddb_current_meeting_id');
+    const meetingId = expectedSessionKey || currentMeetingId || sessionStorage.getItem('indexeddb_current_meeting_id');
 
     if (!meetingId) {
       console.error('[IndexedDB] ❌ Cannot mark meeting as saved: No meeting ID available!');
@@ -501,9 +546,11 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
     try {
       await indexedDBService.markMeetingSaved(meetingId);
 
-      // Clear both sources
-      setCurrentMeetingId(null);
-      sessionStorage.removeItem('indexeddb_current_meeting_id');
+      // An older save must not clear a newly started session's recovery identity.
+      setCurrentMeetingId(current => !expectedSessionKey || current === expectedSessionKey ? null : current);
+      if (!expectedSessionKey || sessionStorage.getItem('indexeddb_current_meeting_id') === expectedSessionKey) {
+        sessionStorage.removeItem('indexeddb_current_meeting_id');
+      }
     } catch (error) {
       console.error('[IndexedDB] ❌ Failed to mark meeting as saved:', error);
     }

@@ -5,6 +5,11 @@
 # dependencies
 /node_modules
 **/models
+
+# Vendored VAD asset embedded by Silero at build time
+!/vendor/silero/models/
+/vendor/silero/models/*
+!/vendor/silero/models/silero_vad.onnx
 /.pnp
 .pnp.*
 .yarn/*
@@ -77,3 +82,17 @@ experiments/
 target/
 
 frontend/src-tauri/binaries/
+
+# Local development tools and planning artifacts
+/_bmad/
+/_bmad-output/
+/.agents/
+/.codex/
+/.playwright-mcp/
+/.aws/
+/.mcp.json
+/docs/BMAD.md
+
+# Local Windows diagnostic probes
+/scripts/autorecord-windows-probe/
+/scripts/call-detection-probe/

@@ -10,12 +10,34 @@ import { listen, UnlistenFn } from '@tauri-apps/api/event';
 
 export type StopOutcome = 'stopped' | 'already_stopping' | 'not_active';
 
+export interface SessionRef { session_id: string; generation: string }
+export interface FinalizationPayload {
+  session: SessionRef; operation_id: string; native_saved: true;
+  artifact_ref: string; transcript_ref: string; meeting_title: string;
+  folder_path: string | null; transcripts: import('@/types').Transcript[];
+}
+export interface CleanupPayload {
+  session: SessionRef; operation_id: string; discard_intent_ref: string;
+  artifact_ref: string; indexeddb_recovery_ref: string; meeting_id: string | null;
+}
+export interface CleanupOperation { runtime_id: string; payload: CleanupPayload }
+export interface AutorecordSnapshot {
+  end_prompt?: { continue_nonce: string; stop_nonce: string; tag: string } | null;
+  version: 1; runtime_id: string; sequence: string; phase: string;
+  session: SessionRef | null;
+  pending_ack: ({ kind: 'save'; payload: FinalizationPayload } | { kind: 'cleanup'; payload: CleanupPayload }) & { required_layers: string[]; acknowledged_layers: string[] } | null;
+  terminal_intent?: { kind: 'save' | 'discard'; operation_id: string } | null;
+  last_outcome?: { outcome: string; session: SessionRef } | null;
+}
+export interface SaveOperation { runtime_id: string; payload: FinalizationPayload }
+
 export interface RecordingState {
   is_recording: boolean;
   is_paused: boolean;
   is_active: boolean;
   recording_duration: number | null;
   active_duration: number | null;
+  session_metadata?: AutorecordSnapshot;
 }
 
 export interface RecordingStoppedPayload {
@@ -50,6 +72,32 @@ function withStartTimeout<T>(promise: Promise<T>): Promise<T> {
  * Singleton service for managing recording lifecycle operations
  */
 export class RecordingService {
+  async snapshot(): Promise<AutorecordSnapshot> {
+    return invoke<AutorecordSnapshot>('autorecord_reconcile_cleanup_v1');
+  }
+  async discardedSessions(): Promise<string[]> {
+    return invoke<string[]>('autorecord_discarded_sessions_v1');
+  }
+  async retryCleanup(session: SessionRef, operationId: string): Promise<void> {
+    return invoke('autorecord_retry_cleanup_v1', { expected: session, operationId });
+  }
+  async acknowledgeCleanup(operation: CleanupOperation, failure = false): Promise<void> {
+    return invoke('autorecord_ack_v1', { ack: {
+      version: 1, runtime_id: operation.runtime_id, session: operation.payload.session,
+      operation_id: operation.payload.operation_id, layer: 'indexeddb_recovery',
+      outcome: failure ? 'retryable_failure' : 'complete', meeting_id: null,
+      error_code: failure ? 'indexeddb_cleanup_failed' : null,
+    } });
+  }
+  async acknowledgeSave(operation: SaveOperation, meetingId: string | null, failure = false): Promise<void> {
+    return invoke('autorecord_ack_v1', { ack: {
+      version: 1, runtime_id: operation.runtime_id, session: operation.payload.session,
+      operation_id: operation.payload.operation_id, layer: 'meeting_db',
+      outcome: failure ? 'retryable_failure' : 'complete', meeting_id: meetingId,
+      error_code: failure ? 'frontend_save_failed' : null,
+    } });
+  }
+
   /**
    * Check if recording is currently active
    * @returns Promise<boolean>
@@ -135,8 +183,8 @@ export class RecordingService {
    * @param callback - Function to call when recording starts
    * @returns Promise that resolves to unlisten function
    */
-  async onRecordingStarted(callback: () => void): Promise<UnlistenFn> {
-    return listen('recording-started', callback);
+  async onRecordingStarted(callback: (payload?: { session?: SessionRef }) => void): Promise<UnlistenFn> {
+    return listen<{ session?: SessionRef }>('recording-started', event => callback(event.payload));
   }
 
   /**

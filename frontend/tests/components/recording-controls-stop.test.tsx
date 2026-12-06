@@ -22,7 +22,7 @@ mock.module('@tauri-apps/api/core', () => ({ invoke }));
 mock.module('@tauri-apps/api/path', () => ({ appDataDir: async () => '/tmp' }));
 mock.module('@tauri-apps/api/event', () => ({ listen: async () => () => {} }));
 mock.module('../../src/contexts/RecordingStateContext', () => ({
-  useRecordingState: () => ({ isPaused: false, isStartingRecording: false, isStopping: globalStopping }),
+  useRecordingState: () => ({ isPaused: false, isStartingRecording: false, isStopping: globalStopping, setStatus: () => {} }),
 }));
 mock.module('../../src/lib/analytics', () => ({ default: {
   trackButtonClick: () => {}, trackTranscriptionSuccess: () => {},
@@ -71,7 +71,10 @@ test('owner completion waits for the native stop and preserves errors', async ()
       expect(releaseStop).toBeDefined();
       await act(async () => releaseStop!());
       expect(postprocess).toHaveBeenCalledWith(true);
-    } else expect(postprocess).toHaveBeenCalledWith(false);
+    } else {
+      expect(postprocess).not.toHaveBeenCalled();
+      expect(JSON.stringify(renderer!.toJSON())).toContain('Finish saving');
+    }
     await act(async () => renderer!.unmount());
     renderer = undefined;
   }

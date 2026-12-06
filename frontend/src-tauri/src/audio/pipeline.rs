@@ -1,15 +1,19 @@
-use std::sync::Arc;
-use std::collections::VecDeque;
-use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
 use anyhow::Result;
 use log::{debug, error, info, warn};
-use rubato::{Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction};
+use rubato::{
+    Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction,
+};
+use std::collections::VecDeque;
+use std::sync::Arc;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 
+use super::audio_processing::{
+    audio_to_mono, HighPassFilter, LoudnessNormalizer, NoiseSuppressionProcessor,
+};
 use super::devices::AudioDevice;
-use super::recording_state::{AudioChunk, AudioError, RecordingState, DeviceType};
-use super::audio_processing::{audio_to_mono, LoudnessNormalizer, NoiseSuppressionProcessor, HighPassFilter};
-use super::vad::{ContinuousVadProcessor};
+use super::recording_state::{AudioChunk, AudioError, DeviceType, RecordingState, PipelineInput};
+use super::vad::ContinuousVadProcessor;
 
 /// How long a silence must last before the VAD closes a speech segment, and
 /// therefore how long the audio clips handed to the ASR engine are.
@@ -191,11 +195,15 @@ impl AudioMixerRingBuffer {
         // System audio (especially Core Audio on macOS) can have significant jitter
         // due to sample-by-sample streaming → batching → channel transmission
         // Accounts for: RNNoise buffering + Core Audio jitter + processing delays
-        let max_buffer_size = window_size_samples * 8;  // 400ms (was 200ms)
+        let max_buffer_size = window_size_samples * 8; // 400ms (was 200ms)
 
-        info!("🔊 Ring buffer initialized: window={}ms ({} samples), max={}ms ({} samples)",
-              window_ms, window_size_samples,
-              window_ms * 8.0, max_buffer_size);
+        info!(
+            "🔊 Ring buffer initialized: window={}ms ({} samples), max={}ms ({} samples)",
+            window_ms,
+            window_size_samples,
+            window_ms * 8.0,
+            max_buffer_size
+        );
 
         Self {
             #[cfg(not(target_os = "linux"))]
@@ -309,9 +317,31 @@ impl AudioMixerRingBuffer {
     }
 
     #[cfg(not(target_os = "linux"))]
+    fn push_for_mixing(&mut self, source: DeviceType, samples: Vec<f32>) -> bool {
+        let dropped = self.would_overflow(&source, samples.len());
+        self.add_samples(source, samples);
+        dropped
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn would_overflow(&self, source: &DeviceType, count: usize) -> bool {
+        let len = match source {
+            DeviceType::Microphone => self.mic_buffer.len(),
+            DeviceType::System => self.system_buffer.len(),
+        };
+        len.saturating_add(count) > self.max_buffer_size
+    }
+
+    #[cfg(all(test, not(target_os = "linux")))]
+    fn has_padding(&self) -> bool {
+        self.mic_buffer.len() < self.window_size_samples
+            || self.system_buffer.len() < self.window_size_samples
+    }
+
+    #[cfg(not(target_os = "linux"))]
     fn can_mix(&self) -> bool {
-        self.mic_buffer.len() >= self.window_size_samples ||
-        self.system_buffer.len() >= self.window_size_samples
+        self.mic_buffer.len() >= self.window_size_samples
+            || self.system_buffer.len() >= self.window_size_samples
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -346,7 +376,9 @@ impl AudioMixerRingBuffer {
         // Extract system window (or pad with zeros if insufficient data)
         let sys_window = if self.system_buffer.len() >= self.window_size_samples {
             // Enough system data - drain window
-            self.system_buffer.drain(0..self.window_size_samples).collect()
+            self.system_buffer
+                .drain(0..self.window_size_samples)
+                .collect()
         } else if !self.system_buffer.is_empty() {
             // Some system data but not enough - consume all + pad with zeros
             let available: Vec<f32> = self.system_buffer.drain(..).collect();
@@ -365,7 +397,6 @@ impl AudioMixerRingBuffer {
 
         Some((mic_window, sys_window))
     }
-
 }
 
 /// Simple audio mixer without aggressive ducking
@@ -392,7 +423,7 @@ impl ProfessionalAudioMixer {
             // This prevents constant soft scaling which can cause pumping artifacts
             // Mic is normalized to -23 LUFS (already optimal), system needs reduction
             let sys_scaled = sys * 1.0;
-            let _mic_scaled = mic * 0.8;  // Reserved for future mic scaling
+            let _mic_scaled = mic * 0.8; // Reserved for future mic scaling
 
             // Sum without ducking - mic stays at full volume, system slightly reduced
             let sum = mic + sys_scaled;
@@ -420,21 +451,23 @@ impl ProfessionalAudioMixer {
 pub struct AudioCapture {
     device: Arc<AudioDevice>,
     state: Arc<RecordingState>,
-    sample_rate: u32,        // Original device sample rate
+    sample_rate: u32, // Original device sample rate
     channels: u16,
     chunk_counter: Arc<std::sync::atomic::AtomicU64>,
     device_type: DeviceType,
     recording_sender: Option<mpsc::UnboundedSender<AudioChunk>>,
-    needs_resampling: bool,  // Flag if resampling is required
+    needs_resampling: bool, // Flag if resampling is required
     // CRITICAL FIX: Persistent resampler to preserve energy across chunks
     resampler: Arc<std::sync::Mutex<Option<SincFixedIn<f32>>>>,
     // Buffering for variable-size chunks → fixed-size resampler input
     resampler_input_buffer: Arc<std::sync::Mutex<Vec<f32>>>,
-    resampler_chunk_size: usize,  // Fixed chunk size for resampler (512 samples)
+    resampler_chunk_size: usize, // Fixed chunk size for resampler (512 samples)
     // Audio enhancement processors (microphone only)
     noise_suppressor: Arc<std::sync::Mutex<Option<NoiseSuppressionProcessor>>>,
     high_pass_filter: Arc<std::sync::Mutex<Option<HighPassFilter>>>,
     // EBU R128 normalizer for microphone audio (per-device, stateful)
+    source_samples_seen: Arc<std::sync::atomic::AtomicU64>,
+    pending_span: Arc<std::sync::Mutex<Option<super::farewell::SampleSpan>>>,
     normalizer: Arc<std::sync::Mutex<Option<LoudnessNormalizer>>>,
     #[cfg(target_os = "linux")]
     fallback_clock: Arc<std::sync::Mutex<(Option<f64>, u64)>>,
@@ -456,12 +489,11 @@ impl AudioCapture {
 
         // Detect device kind (Bluetooth vs Wired) for adaptive processing
         // Use reasonable defaults for buffer size (512 samples is typical)
-        let device_kind = super::device_detection::InputDeviceKind::detect(&device.name, 512, sample_rate);
+        let device_kind =
+            super::device_detection::InputDeviceKind::detect(&device.name, 512, sample_rate);
 
         if needs_resampling {
-            warn!(
-                "⚠️ SAMPLE RATE MISMATCH DETECTED ⚠️"
-            );
+            warn!("⚠️ SAMPLE RATE MISMATCH DETECTED ⚠️");
             warn!(
                 "🔄 [{:?}] Audio device '{}' ({:?}) reports {} Hz (pipeline expects {} Hz)",
                 device_type, device.name, device_kind, sample_rate, TARGET_SAMPLE_RATE
@@ -494,7 +526,10 @@ impl AudioCapture {
 
         // Initialize audio enhancement processors for MICROPHONE ONLY
         // System audio doesn't need enhancement (already clean)
-        let (noise_suppressor, high_pass_filter, normalizer) = if matches!(device_type, DeviceType::Microphone) {
+        let (noise_suppressor, high_pass_filter, normalizer) = if matches!(
+            device_type,
+            DeviceType::Microphone
+        ) {
             // Initialize noise suppression (RNNoise) at 48kHz - CONDITIONAL based on flag
             let ns = if super::ffmpeg_mixer::RNNOISE_APPLY_ENABLED {
                 match NoiseSuppressionProcessor::new(TARGET_SAMPLE_RATE) {
@@ -516,18 +551,27 @@ impl AudioCapture {
             // Initialize high-pass filter (removes rumble below 80 Hz)
             let hpf = {
                 let filter = HighPassFilter::new(TARGET_SAMPLE_RATE, 80.0);
-                info!("✅ High-pass filter initialized for microphone '{}' (cutoff: 80 Hz)", device.name);
+                info!(
+                    "✅ High-pass filter initialized for microphone '{}' (cutoff: 80 Hz)",
+                    device.name
+                );
                 Some(filter)
             };
 
             // Initialize EBU R128 normalizer (professional loudness standard)
             let norm = match LoudnessNormalizer::new(1, TARGET_SAMPLE_RATE) {
                 Ok(normalizer) => {
-                    info!("✅ EBU R128 normalizer initialized for microphone '{}' (target: -23 LUFS)", device.name);
+                    info!(
+                        "✅ EBU R128 normalizer initialized for microphone '{}' (target: -23 LUFS)",
+                        device.name
+                    );
                     Some(normalizer)
                 }
                 Err(e) => {
-                    warn!("⚠️ Failed to create normalizer for microphone: {}, normalization disabled", e);
+                    warn!(
+                        "⚠️ Failed to create normalizer for microphone: {}, normalization disabled",
+                        e
+                    );
                     None
                 }
             };
@@ -535,7 +579,10 @@ impl AudioCapture {
             (ns, hpf, norm)
         } else {
             // System audio: no enhancement needed
-            info!("ℹ️ System audio '{}' captured raw (no enhancement)", device.name);
+            info!(
+                "ℹ️ System audio '{}' captured raw (no enhancement)",
+                device.name
+            );
             (None, None, None)
         };
 
@@ -570,19 +617,24 @@ impl AudioCapture {
 
             match SincFixedIn::<f32>::new(
                 ratio,
-                2.0,  // Maximum relative deviation
+                2.0, // Maximum relative deviation
                 params,
                 RESAMPLER_CHUNK_SIZE,
-                1,    // Mono
+                1, // Mono
             ) {
                 Ok(resampler) => {
-                    info!("✅ Persistent resampler initialized for '{}' ({}Hz → {}Hz, chunk_size={})",
-                          device.name, sample_rate, TARGET_SAMPLE_RATE, RESAMPLER_CHUNK_SIZE);
+                    info!(
+                        "✅ Persistent resampler initialized for '{}' ({}Hz → {}Hz, chunk_size={})",
+                        device.name, sample_rate, TARGET_SAMPLE_RATE, RESAMPLER_CHUNK_SIZE
+                    );
                     info!("   Buffering enabled for variable-size chunks (e.g., 320, 512, 1024, etc.)");
                     Some(resampler)
                 }
                 Err(e) => {
-                    warn!("⚠️ Failed to create persistent resampler: {}, will use fallback", e);
+                    warn!(
+                        "⚠️ Failed to create persistent resampler: {}, will use fallback",
+                        e
+                    );
                     None
                 }
             }
@@ -602,16 +654,30 @@ impl AudioCapture {
             recording_sender,
             needs_resampling,
             resampler: Arc::new(std::sync::Mutex::new(resampler)),
-            resampler_input_buffer: Arc::new(std::sync::Mutex::new(Vec::with_capacity(RESAMPLER_CHUNK_SIZE * 2))),
+            resampler_input_buffer: Arc::new(std::sync::Mutex::new(Vec::with_capacity(
+                RESAMPLER_CHUNK_SIZE * 2,
+            ))),
             resampler_chunk_size: RESAMPLER_CHUNK_SIZE,
             noise_suppressor: Arc::new(std::sync::Mutex::new(noise_suppressor)),
             high_pass_filter: Arc::new(std::sync::Mutex::new(high_pass_filter)),
+            source_samples_seen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            pending_span: Arc::new(std::sync::Mutex::new(None)),
             normalizer: Arc::new(std::sync::Mutex::new(normalizer)),
             // Using global recording time for sync
         }
     }
 
     /// Process audio data directly from callback
+    pub(crate) fn observe_source(&self, data:&[f32], info:&cpal::InputCallbackInfo, clock:&mut super::speech_coverage::SampleClock, token:&std::sync::atomic::AtomicU64, authority:Option<super::speech_coverage::Authority>) {
+        if !self.state.is_recording() || self.state.is_paused() { return; }
+        let from_us=clock.map(info,data.len()/self.channels as usize,self.sample_rate,super::recording_session::monotonic_us(),self.device_type==DeviceType::System);
+        let generation=token.load(std::sync::atomic::Ordering::SeqCst);
+        let mapped=authority.is_some() && generation!=0 && generation!=u64::MAX;
+        *self.pending_span.lock().unwrap()=from_us.filter(|_|mapped).map(|from_us|super::farewell::SampleSpan {from_us,samples:data.len()/self.channels as usize,rate:self.sample_rate});
+        let samples=if self.channels>1 {audio_to_mono(data,self.channels)} else {data.to_vec()};
+        self.state.send_source_frame(super::speech_coverage::SourceFrame {permit:None,source:self.device_type.clone(),generation:token.load(std::sync::atomic::Ordering::SeqCst),authority,from_us,sample_rate:self.sample_rate,samples});
+    }
+
     pub fn process_audio_data(&self, data: &[f32]) {
         self.process_audio_data_with_timestamp(data, None);
     }
@@ -627,6 +693,8 @@ impl AudioCapture {
             return;
         }
 
+        let seen=self.source_samples_seen.fetch_add((data.len()/self.channels as usize) as u64,std::sync::atomic::Ordering::SeqCst);
+        let mut source_span=self.pending_span.lock().unwrap().take().filter(|s| !self.needs_resampling && self.sample_rate==48000 && !super::ffmpeg_mixer::RNNOISE_APPLY_ENABLED && s.samples==data.len()/self.channels as usize);
         // Convert to mono if needed
         let mut mono_data = if self.channels > 1 {
             audio_to_mono(data, self.channels)
@@ -666,7 +734,8 @@ impl AudioCapture {
                         // Process as many complete chunks as we have
                         while buffer_lock.len() >= self.resampler_chunk_size {
                             // Extract exactly chunk_size samples
-                            let chunk: Vec<f32> = buffer_lock.drain(0..self.resampler_chunk_size).collect();
+                            let chunk: Vec<f32> =
+                                buffer_lock.drain(0..self.resampler_chunk_size).collect();
 
                             // Rubato expects input as Vec<Vec<f32>> (one Vec per channel)
                             let waves_in = vec![chunk];
@@ -720,7 +789,11 @@ impl AudioCapture {
                     0.0
                 };
                 let ratio = TARGET_SAMPLE_RATE as f64 / self.sample_rate as f64;
-                let rms_preservation = if before_rms > 0.0 { (after_rms / before_rms) * 100.0 } else { 100.0 };
+                let rms_preservation = if before_rms > 0.0 {
+                    (after_rms / before_rms) * 100.0
+                } else {
+                    100.0
+                };
 
                 let buffer_size = if let Ok(buf) = self.resampler_input_buffer.lock() {
                     buf.len()
@@ -730,18 +803,11 @@ impl AudioCapture {
 
                 info!(
                     "🔄 [{:?}] Persistent buffered resampler: {}Hz → {}Hz (ratio: {:.2}x)",
-                    self.device_type,
-                    self.sample_rate,
-                    TARGET_SAMPLE_RATE,
-                    ratio
+                    self.device_type, self.sample_rate, TARGET_SAMPLE_RATE, ratio
                 );
                 info!(
                     "   Chunk {}: {} → {} samples, RMS preservation: {:.1}%, buffer: {}",
-                    chunk_id,
-                    before_len,
-                    after_len,
-                    rms_preservation,
-                    buffer_size
+                    chunk_id, before_len, after_len, rms_preservation, buffer_size
                 );
             }
         }
@@ -785,8 +851,10 @@ impl AudioCapture {
 
                             // WARN if significant length mismatch
                             if length_delta > 50 {
-                                warn!("⚠️ RNNoise length mismatch: input={} output={} (delta={})",
-                                      before_len, after_len, length_delta);
+                                warn!(
+                                    "⚠️ RNNoise length mismatch: input={} output={} (delta={})",
+                                    before_len, after_len, length_delta
+                                );
                             }
                         }
                     }
@@ -796,21 +864,32 @@ impl AudioCapture {
             // STEP 3: Apply EBU R128 normalization (professional loudness standard)
             if let Ok(mut normalizer_lock) = self.normalizer.lock() {
                 if let Some(ref mut normalizer) = *normalizer_lock {
+                    // Limiter returns input delayed by lookahead_samples - 1.
+                    // Its initial zeros have no source mapping.
+                    let delay=normalizer.source_delay_samples() as u64;
+                    source_span=source_span.and_then(|span|span.delayed(delay,seen));
                     mono_data = normalizer.normalize_loudness(&mono_data);
 
                     // Log normalization occasionally for debugging
                     let chunk_id = self.chunk_counter.load(std::sync::atomic::Ordering::SeqCst);
                     if chunk_id % 200 == 0 && !mono_data.is_empty() {
-                        let rms = (mono_data.iter().map(|&x| x * x).sum::<f32>() / mono_data.len() as f32).sqrt();
+                        let rms = (mono_data.iter().map(|&x| x * x).sum::<f32>()
+                            / mono_data.len() as f32)
+                            .sqrt();
                         let peak = mono_data.iter().map(|&x| x.abs()).fold(0.0f32, f32::max);
-                        debug!("🎤 After normalization chunk {}: RMS={:.4}, Peak={:.4}", chunk_id, rms, peak);
+                        debug!(
+                            "🎤 After normalization chunk {}: RMS={:.4}, Peak={:.4}",
+                            chunk_id, rms, peak
+                        );
                     }
                 }
             }
         }
 
         // Create audio chunk with stream-specific timestamp (get ID first for logging)
-        let chunk_id = self.chunk_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let chunk_id = self
+            .chunk_counter
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
         // RAW AUDIO: No gain applied here - will be applied AFTER mixing
         // This prevents amplifying system audio bleed-through in the microphone
@@ -833,7 +912,7 @@ impl AudioCapture {
         //     let raw_peak = mono_data.iter().map(|&x| x.abs()).fold(0.0f32, f32::max);
         //     info!("🔊 [{:?}] Chunk {} - Raw: RMS={:.6}, Peak={:.6}",
         //       self.device_type, chunk_id, raw_rms, raw_peak);
-            
+
         //     // Warn if system audio is completely silent
         //     if raw_rms == 0.0 && raw_peak == 0.0 {
         //         warn!("⚠️ System audio producing ZERO audio - check permissions or hardware!");
@@ -856,11 +935,18 @@ impl AudioCapture {
 
         // RAW AUDIO CHUNK: No gain applied - will be mixed and gained downstream
         // Use 48kHz if we resampled, otherwise use original rate
+        let mono_data_len=mono_data.len();
         let audio_chunk = AudioChunk {
-            data: mono_data,  // Raw audio (resampled if needed), no gain yet
-            sample_rate: if self.needs_resampling { 48000 } else { self.sample_rate },
+            data: mono_data, // Raw audio (resampled if needed), no gain yet
+            sample_rate: if self.needs_resampling {
+                48000
+            } else {
+                self.sample_rate
+            },
             timestamp,
             chunk_id,
+            source_span: source_span.filter(|s|s.samples==mono_data_len),
+            live_transcript: None,
             device_type: self.device_type.clone(),
         };
 
@@ -975,7 +1061,12 @@ impl PipelineLogStats {
 /// VAD-driven audio processing pipeline
 /// Uses Voice Activity Detection to segment speech in real-time and send only speech to Whisper
 pub struct AudioPipeline {
-    receiver: mpsc::UnboundedReceiver<AudioChunk>,
+    receiver: mpsc::UnboundedReceiver<PipelineInput>,
+    #[cfg(not(target_os = "linux"))]
+    source_spans: [super::farewell::SpanQueue; 2],
+    #[cfg(not(target_os = "linux"))]
+    mixed_clock: super::farewell::MixedClock,
+    live_authority: Option<super::speech_coverage::Authority>,
     transcription_sender: mpsc::UnboundedSender<AudioChunk>,
     state: Arc<RecordingState>,
     vad_processor: ContinuousVadProcessor,
@@ -992,7 +1083,7 @@ pub struct AudioPipeline {
 
 impl AudioPipeline {
     pub fn new(
-        receiver: mpsc::UnboundedReceiver<AudioChunk>,
+        receiver: mpsc::UnboundedReceiver<PipelineInput>,
         transcription_sender: mpsc::UnboundedSender<AudioChunk>,
         state: Arc<RecordingState>,
         target_chunk_duration_ms: u32,
@@ -1004,14 +1095,27 @@ impl AudioPipeline {
     ) -> Result<Self> {
         // Log device characteristics for adaptive buffering
         info!("🎛️ AudioPipeline initializing with device characteristics:");
-        info!("   Mic: '{}' ({:?}) - Buffer: {:?}",
-              mic_device_name, mic_device_kind, mic_device_kind.buffer_timeout());
-        info!("   System: '{}' ({:?}) - Buffer: {:?}",
-              system_device_name, system_device_kind, system_device_kind.buffer_timeout());
+        info!(
+            "   Mic: '{}' ({:?}) - Buffer: {:?}",
+            mic_device_name,
+            mic_device_kind,
+            mic_device_kind.buffer_timeout()
+        );
+        info!(
+            "   System: '{}' ({:?}) - Buffer: {:?}",
+            system_device_name,
+            system_device_kind,
+            system_device_kind.buffer_timeout()
+        );
 
         // Device kind information can be used for adaptive buffering in the future
         // For now, we log it for monitoring and potential optimization
-        let _ = (mic_device_name, mic_device_kind, system_device_name, system_device_kind);
+        let _ = (
+            mic_device_name,
+            mic_device_kind,
+            system_device_name,
+            system_device_kind,
+        );
 
         // Create VAD processor. The VAD processor handles 48kHz->16kHz resampling
         // internally.
@@ -1036,8 +1140,7 @@ impl AudioPipeline {
         // indefinitely and withheld live transcript emission, so live and batch
         // deliberately diverge. Bounded live segments under continuous speech
         // are tracked in #756.
-        let vad_processor =
-            ContinuousVadProcessor::new(sample_rate, VAD_REDEMPTION_TIME_MS)?;
+        let vad_processor = ContinuousVadProcessor::new(sample_rate, VAD_REDEMPTION_TIME_MS)?;
         info!(
             "VAD-driven pipeline: segments dispatched per speech burst (redemption_time={}ms)",
             VAD_REDEMPTION_TIME_MS
@@ -1052,6 +1155,11 @@ impl AudioPipeline {
 
         Ok(Self {
             receiver,
+            #[cfg(not(target_os = "linux"))]
+            source_spans: Default::default(),
+            #[cfg(not(target_os = "linux"))]
+            mixed_clock: Default::default(),
+            live_authority: super::recording_commands::speech_authority(),
             transcription_sender,
             state,
             vad_processor,
@@ -1062,7 +1170,7 @@ impl AudioPipeline {
             // Initialize professional audio mixing
             ring_buffer,
             mixer,
-            recording_sender_for_mixed: None,  // Will be set by manager
+            recording_sender_for_mixed: None, // Will be set by manager
         })
     }
 
@@ -1070,22 +1178,33 @@ impl AudioPipeline {
     pub async fn run(mut self) -> Result<()> {
         info!("VAD-driven audio pipeline started - segments sent in real-time based on speech detection");
 
+        let coverage_authority = self.live_authority.clone();
+        let mut source_observers = super::speech_coverage::Observers::default();
         // CRITICAL FIX: Continue processing until channel is closed, not based on recording state
         // This ensures ALL chunks are processed during shutdown, fixing premature meeting completion
         // Previous bug: Loop checked `while self.state.is_recording()` which caused early exit when
         // stop_recording() was called, losing flush signals and remaining chunks in the pipeline
         loop {
-            let wait = std::time::Duration::from_millis(50);
+            source_observers.drain();
             // Receive audio chunks with timeout
             match tokio::time::timeout(
-                wait,
-                self.receiver.recv()
-            ).await {
-                Ok(Some(chunk)) => {
+                std::time::Duration::from_millis(50), // Shorter timeout for responsiveness
+                self.receiver.recv(),
+            )
+            .await
+            {
+                Ok(Some(PipelineInput::Source(frame))) => {
+                    source_observers.process(frame);
+                    continue;
+                }
+                Ok(Some(PipelineInput::Audio(chunk))) => {
                     // PERFORMANCE: Check for flush signal (special chunk with ID >= u64::MAX - 10)
                     // Multiple flush signals may be sent to ensure processing
                     if chunk.chunk_id >= u64::MAX - 10 {
-                        info!("📥 Received FLUSH signal #{} - flushing VAD processor", u64::MAX - chunk.chunk_id);
+                        info!(
+                            "📥 Received FLUSH signal #{} - flushing VAD processor",
+                            u64::MAX - chunk.chunk_id
+                        );
                         self.flush_remaining_audio()?;
                         // Continue processing to handle any remaining chunks
                         continue;
@@ -1099,12 +1218,28 @@ impl AudioPipeline {
                     self.ring_buffer.add_samples_at(chunk.device_type, chunk.data,
                         (chunk.timestamp * self.sample_rate as f64).round().max(0.0) as u64);
                     #[cfg(not(target_os = "linux"))]
-                    self.ring_buffer.add_samples(chunk.device_type, chunk.data);
+                    {
+                        // A padded render window is harmless. Real drops invalidate
+                        // coverage and erase timing for samples that remain buffered.
+                        let index = super::speech_coverage::index(&chunk.device_type);
+                        self.source_spans[index].push(chunk.data.len(), chunk.source_span);
+                        if self.ring_buffer.push_for_mixing(chunk.device_type, chunk.data) {
+                            super::recording_commands::speech_reset(
+                                coverage_authority.as_ref(), "capture_gap",
+                            );
+                            source_observers.reset();
+                            for spans in &mut self.source_spans {
+                                spans.clear();
+                            }
+                            self.source_spans[0].push(self.ring_buffer.mic_buffer.len(), None);
+                            self.source_spans[1].push(self.ring_buffer.system_buffer.len(), None);
+                        }
+                    }
                     self.mix_ready(false, chunk.timestamp);
 
                 }
                 Ok(None) => break,
-                Err(_) => continue,
+                Err(_) => super::recording_commands::speech_tick(coverage_authority.as_ref()),
             }
         }
 
@@ -1119,7 +1254,25 @@ impl AudioPipeline {
             #[cfg(target_os = "linux")]
             let window = self.ring_buffer.extract_aligned(flush);
             #[cfg(not(target_os = "linux"))]
-            let window = { let _ = flush; self.ring_buffer.extract_window() };
+            let window = {
+                let _ = flush;
+                if !self.ring_buffer.can_mix() {
+                    break;
+                }
+                let count = self.ring_buffer.window_size_samples;
+                let mic_count = self.ring_buffer.mic_buffer.len().min(count);
+                let system_count = self.ring_buffer.system_buffer.len().min(count);
+                let mic_time = self.source_spans[0].take(mic_count);
+                let system_time = self.source_spans[1].take(system_count);
+                self.mixed_clock.push_mix(
+                    count,
+                    mic_count,
+                    if self.sample_rate == 48_000 { mic_time } else { None },
+                    system_count,
+                    if self.sample_rate == 48_000 { system_time } else { None },
+                );
+                self.ring_buffer.extract_window()
+            };
             let Some((mic, system)) = window else { break; };
             #[cfg(target_os = "linux")]
             let timestamp = { let _ = timestamp; (self.ring_buffer.position.unwrap() - mic.len() as u64) as f64 / self.sample_rate as f64 };
@@ -1144,11 +1297,14 @@ impl AudioPipeline {
                     let duration_ms = segment.end_timestamp_ms - segment.start_timestamp_ms;
                     if segment.samples.len() >= 800 {
                         self.log_stats.record_segment(duration_ms);
+                        let live_transcript = self.live_segment(segment.start_sample, segment.end_sample);
                         let transcription_chunk = AudioChunk {
                             data: segment.samples,
                             sample_rate: 16000,
                             timestamp: segment.start_timestamp_ms / 1000.0,
                             chunk_id: self.chunk_id_counter,
+                            source_span: None,
+                            live_transcript,
                             device_type: DeviceType::Microphone,
                         };
                         if self.transcription_sender.send(transcription_chunk).is_err() {
@@ -1171,10 +1327,26 @@ impl AudioPipeline {
                 sample_rate: self.sample_rate,
                 timestamp,
                 chunk_id: self.chunk_id_counter,
-                device_type: DeviceType::Microphone,  // Mixed audio
+                source_span: None,
+                live_transcript: None,
+                device_type: DeviceType::Microphone, // Mixed audio
             };
             let _ = sender.send(recording_chunk);
         }
+    }
+
+    fn live_segment(&self, start_sample: u64, end_sample: u64) -> Option<super::farewell::LiveSegment> {
+        #[cfg(target_os = "linux")]
+        let audio_end_time_ms = None;
+        #[cfg(not(target_os = "linux"))]
+        let audio_end_time_ms = self.mixed_clock.end(start_sample, end_sample);
+        self.live_authority.clone().map(|authority| super::farewell::LiveSegment {
+            authority,
+            start_sample,
+            end_sample,
+            sample_rate_hz: 16_000,
+            audio_end_time_ms,
+        })
     }
 
     fn flush_remaining_audio(&mut self) -> Result<()> {
@@ -1186,11 +1358,14 @@ impl AudioPipeline {
                     let duration_ms = segment.end_timestamp_ms - segment.start_timestamp_ms;
                     if segment.samples.len() >= 800 {
                         self.log_stats.record_segment(duration_ms);
+                        let live_transcript = self.live_segment(segment.start_sample, segment.end_sample);
                         let transcription_chunk = AudioChunk {
                             data: segment.samples,
                             sample_rate: 16000,
                             timestamp: segment.start_timestamp_ms / 1000.0,
                             chunk_id: self.chunk_id_counter,
+                            source_span: None,
+                            live_transcript,
                             device_type: DeviceType::Microphone,
                         };
                         if self.transcription_sender.send(transcription_chunk).is_err() {
@@ -1231,7 +1406,7 @@ impl AudioPipeline {
 /// Simple audio pipeline manager
 pub struct AudioPipelineManager {
     pipeline_handle: Option<JoinHandle<Result<()>>>,
-    audio_sender: Option<mpsc::UnboundedSender<AudioChunk>>,
+    audio_sender: Option<mpsc::UnboundedSender<PipelineInput>>,
 }
 
 impl AudioPipelineManager {
@@ -1257,12 +1432,17 @@ impl AudioPipelineManager {
     ) -> Result<()> {
         // Log device information for adaptive buffering
         info!("🎙️ Starting pipeline with device info:");
-        info!("   Microphone: '{}' ({:?})", mic_device_name, mic_device_kind);
-        info!("   System Audio: '{}' ({:?})", system_device_name, system_device_kind);
+        info!(
+            "   Microphone: '{}' ({:?})",
+            mic_device_name, mic_device_kind
+        );
+        info!(
+            "   System Audio: '{}' ({:?})",
+            system_device_name, system_device_kind
+        );
 
         // Create audio processing channel
-        let (audio_sender, audio_receiver) = mpsc::unbounded_channel::<AudioChunk>();
-
+        let (audio_sender, audio_receiver) = mpsc::unbounded_channel::<PipelineInput>();
 
         // Create and start pipeline with device information for adaptive mixing
         let mut pipeline = AudioPipeline::new(
@@ -1282,9 +1462,7 @@ impl AudioPipelineManager {
         // This ensures both mic AND system audio are captured in recordings
         pipeline.recording_sender_for_mixed = recording_sender;
 
-        let handle = tokio::spawn(async move {
-            pipeline.run().await
-        });
+        let handle = tokio::spawn(async move { pipeline.run().await });
 
         self.pipeline_handle = Some(handle);
         self.audio_sender = Some(audio_sender);
@@ -1299,17 +1477,24 @@ impl AudioPipelineManager {
         self.audio_sender = None;
 
         // Wait for pipeline to finish
-        if let Some(handle) = self.pipeline_handle.take() {
-            match handle.await {
+        if let Some(handle) = self.pipeline_handle.as_mut() {
+            let result = match handle.await {
                 Ok(result) => result,
                 Err(e) => {
                     error!("Pipeline task failed: {}", e);
-                    Ok(())
+                    Err(anyhow::anyhow!("Pipeline task failed: {}", e))
                 }
-            }
+            };
+            self.pipeline_handle.take();
+            result
         } else {
             Ok(())
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_discard_test_task(&mut self, task: tokio::task::JoinHandle<Result<()>>) {
+        self.pipeline_handle = Some(task);
     }
 
     /// Force immediate flush of accumulated audio and stop pipeline
@@ -1324,11 +1509,13 @@ impl AudioPipelineManager {
                 data: vec![], // Empty data signals flush
                 sample_rate: 16000,
                 timestamp: 0.0,
-                chunk_id: u64::MAX, // Special ID to indicate flush
+                chunk_id: u64::MAX,
+            source_span: None,
+            live_transcript: None, // Special ID to indicate flush
                 device_type: super::recording_state::DeviceType::Microphone,
             };
 
-            if let Err(e) = sender.send(flush_chunk) {
+            if let Err(e) = sender.send(PipelineInput::Audio(flush_chunk)) {
                 warn!("Failed to send flush signal: {}", e);
             } else {
                 info!("📤 Sent flush signal to pipeline");
@@ -1345,9 +1532,11 @@ impl AudioPipelineManager {
                         sample_rate: 16000,
                         timestamp: 0.0,
                         chunk_id: u64::MAX - (i as u64),
+            source_span: None,
+            live_transcript: None,
                         device_type: super::recording_state::DeviceType::Microphone,
                     };
-                    let _ = sender.send(additional_flush);
+                    let _ = sender.send(PipelineInput::Audio(additional_flush));
                 }
 
                 info!("📤 Sent additional flush signals for reliability");
@@ -1410,5 +1599,162 @@ mod policy_tests {
         // uninterrupted speech. Batch import/retranscription use 2000ms.
         // See #679 and #756.
         assert_eq!(VAD_REDEMPTION_TIME_MS, 500);
+    }
+}
+
+#[cfg(all(test, not(target_os = "linux")))]
+mod coverage_tests {
+    use super::*;
+    #[test]
+    fn autorec22_mixer_detects_real_partial_missing_and_overflow_before_padding() {
+        let mut ring=AudioMixerRingBuffer::new(48_000);
+        assert_eq!(ring.window_size_samples,28_800); // Preserve the existing 600ms window.
+        ring.add_samples(DeviceType::Microphone,vec![1.0;28_800]);
+        assert!(ring.has_padding());
+        ring.add_samples(DeviceType::System,vec![-1.0;100]);
+        assert!(ring.has_padding());
+        let (mic,sys)=ring.extract_window().unwrap();
+        assert_eq!(mic.len(),28_800);assert_eq!(sys.len(),28_800);
+        assert_eq!(sys.iter().filter(|x|**x!=0.0).count(),100);
+        assert!(ring.would_overflow(&DeviceType::System,ring.max_buffer_size+1));
+        ring.add_samples(DeviceType::Microphone,vec![0.0;28_800]);
+        ring.add_samples(DeviceType::System,vec![0.0;28_800]);
+        assert!(!ring.has_padding());
+    }
+}
+
+#[cfg(all(test, not(target_os = "linux")))]
+mod asynchronous_coverage_tests {
+    use super::*;
+    use super::super::speech_coverage::{Accumulator, SyntheticSource};
+
+    // Each callback supplies genuine source samples to the observation adapter
+    // before the same callback reaches the production mixer adapter. The clocks
+    // represent continuous sample positions; callback delivery has unequal size
+    // and phase, so ordinary rendering frequently needs partial padded windows.
+    fn trace(system_stops_at:Option<u64>)->(usize,Option<u64>,Option<bool>) {
+        let mut evidence=Accumulator::default();
+        let mut sources=[SyntheticSource::silent(DeviceType::Microphone,0),
+            SyntheticSource::silent(DeviceType::System,7_000)];
+        let mut ring=AudioMixerRingBuffer::new(48_000);
+        let mut mixer=ProfessionalAudioMixer::new(48_000);
+        let mut next=[17_u64,30_u64];
+        let periods=[17_u64,23_u64];
+        let mut ends=[0_u64,7_u64];
+        let mut padded=0;
+        let mut first_proven=None;
+        loop {
+            let i=if next[0]<=next[1] {0} else {1};
+            let now=next[i];if now>20_500 {break;}
+            next[i]+=periods[i];
+            if i==1 && system_stops_at.is_some_and(|stop|now>stop) {continue;}
+            let source=if i==0 {DeviceType::Microphone} else {DeviceType::System};
+            let samples=vec![0.0;(periods[i]*48) as usize];
+            if let Some(end)=sources[i].feed(samples.clone(),now,&mut evidence){ends[i]=end;}
+            let dropped=ring.push_for_mixing(source,samples);
+            assert!(!dropped,"ordinary asynchronous callbacks must not overflow");
+            while ring.can_mix() {
+                if ring.has_padding(){padded+=1;}
+                let (mic,system)=ring.extract_window().unwrap();
+                let rendered=mixer.mix_window(&mic,&system);
+                assert_eq!(rendered.len(),28_800);
+                // Rendered/padded samples have no route back to source evidence.
+            }
+            let intersection=ends[0].min(ends[1]).saturating_sub(7);
+            if evidence.value(now)==Some(true) {
+                assert!(intersection>=20_000);
+                first_proven.get_or_insert(intersection);
+            } else if system_stops_at.is_none() && intersection>=20_000 {
+                panic!("continuous real-source coverage must survive rendering padding");
+            }
+        }
+        (padded,first_proven,evidence.value(20_500))
+    }
+    #[test]
+    fn autorec22_asynchronous_sources_reach_twenty_seconds_despite_partial_mixer_windows() {
+        let (padded,first,final_state)=trace(None);
+        assert!(padded>10,"trace must exercise ordinary partial rendering windows");
+        assert!(first.is_some_and(|duration|(20_000..20_030).contains(&duration)));
+        assert_eq!(final_state,Some(true));
+    }
+    #[test]
+    fn autorec22_asynchronous_missing_source_stays_unknown_despite_mixer_padding() {
+        let (padded,first,final_state)=trace(Some(5_000));
+        assert!(padded>10);assert_eq!(first,None);assert_eq!(final_state,None);
+    }
+}
+
+#[cfg(all(test, not(target_os = "linux")))]
+mod farewell_mapping_tests {
+    use super::*;
+    use super::super::farewell::{MixedClock,SampleSpan,SpanQueue};
+    #[test]
+    fn autorec23_existing_or_mixer_maps_real_contributors_without_mapping_padding() {
+        for (partial,known,expected) in [(0,true,Some(1600)),(14400,true,Some(1600)),(14400,false,None)] {
+            let mut ring=AudioMixerRingBuffer::new(48000);
+            let mut clocks:[SpanQueue;2]=Default::default();
+            if partial>0 {
+                ring.push_for_mixing(DeviceType::System,vec![0.1;partial]);
+                clocks[1].push(partial,if known {Some(SampleSpan{from_us:1_000_000,samples:partial,rate:48000})}else{None});
+                assert!(!ring.can_mix());
+            }
+            ring.push_for_mixing(DeviceType::Microphone,vec![0.1;28800]);
+            clocks[0].push(28800,Some(SampleSpan{from_us:1_000_000,samples:28800,rate:48000}));
+            assert!(ring.can_mix());assert!(ring.has_padding());
+            let mut mixed=MixedClock::default();
+            mixed.push_mix(28800,28800,clocks[0].take(28800),partial,clocks[1].take(partial));
+            let (mic,sys)=ring.extract_window().unwrap();
+            assert_eq!(mic.len(),28800);assert_eq!(sys.len(),28800);
+            assert_eq!(mixed.end(1600,9600),expected);
+        }
+    }
+}
+
+#[cfg(all(test, not(target_os = "linux")))]
+mod autorec_package_regression {
+    use super::*;
+    use super::super::farewell::{MixedClock,SampleSpan,SpanQueue};
+    #[test]
+    fn autorec_package_regression_normalizer_ring_displaced_contributor_endpoints() {
+        for (partial,known,sys_origin,expected) in [
+            (0,true,1_000_000,Some(1590)),
+            (14400,true,1_000_000,Some(1590)),
+            (14400,false,1_000_000,None),
+            (28800,true,1_200_000,Some(1800)),
+            (14400,true,1_500_000,Some(1800)),
+            (28800,true,5_000_000,Some(5600)),
+        ] {
+            let mut normalizer=LoudnessNormalizer::new(1,48000).unwrap();
+            let delay=normalizer.source_delay_samples() as u64;
+            let warmup=normalizer.normalize_loudness(&vec![0.1;28800]);assert_eq!(warmup.len(),28800);
+            let span=SampleSpan{from_us:1_000_000,samples:28800,rate:48000}.delayed(delay,28800).unwrap();
+            // Warmup's leading limiter zeros cannot supply a real source clock.
+            assert!(SampleSpan{from_us:1_000_000,samples:28800,rate:48000}.delayed(delay,0).is_none());
+            let mut ring=AudioMixerRingBuffer::new(48000);let mut clocks:[SpanQueue;2]=Default::default();
+            let mic=normalizer.normalize_loudness(&vec![0.1;28800]);
+            ring.push_for_mixing(DeviceType::Microphone,mic);clocks[0].push(28800,Some(span));
+            if partial>0 {
+                ring.push_for_mixing(DeviceType::System,vec![0.1;partial]);
+                clocks[1].push(partial,if known{Some(SampleSpan{from_us:sys_origin,samples:partial,rate:48000})}else{None});
+            }
+            let mic_count=ring.mic_buffer.len().min(ring.window_size_samples);
+            let sys_count=ring.system_buffer.len().min(ring.window_size_samples);
+            let mut mixed=MixedClock::default();mixed.push_mix(28800,mic_count,clocks[0].take(mic_count),sys_count,clocks[1].take(sys_count));
+            let (mic,sys)=ring.extract_window().unwrap();assert_eq!((mic.len(),sys.len()),(28800,28800));
+            assert_eq!(mixed.end(0,9600),expected,"partial={partial}, known={known}, origin={sys_origin}");
+            if partial==14400 && known && sys_origin==1_500_000 {
+                // A segment wholly in the tail excludes the earlier peer's contribution.
+                assert_eq!(mixed.end(4800,9600),Some(1590));
+            }
+        }
+    }
+    #[test]
+    fn autorec_package_regression_mix_tracks_source_continuity_without_shared_origin() {
+        let mut mixed=MixedClock::default();
+        mixed.push_mix(28800,28800,Some(1_000_000),14400,Some(1_500_000));
+        mixed.push_mix(28800,28800,Some(1_600_000),14400,Some(1_800_000));
+        assert_eq!(mixed.end(0,19200),Some(2200));
+        mixed.push_mix(28800,28800,Some(2_300_000),0,None); // real mic gap
+        assert_eq!(mixed.end(0,28800),None);
     }
 }

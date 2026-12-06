@@ -12,6 +12,7 @@ export interface MeetingMetadata {
   lastUpdated: number;        // Unix timestamp (ms)
   transcriptCount: number;    // Number of transcript segments
   savedToSQLite: boolean;     // Flag: saved to backend DB
+  sessionKey?: string;       // Native recording identity; absent for legacy recovery
   folderPath?: string;        // Path to recording folder
 }
 
@@ -20,7 +21,7 @@ export interface StoredTranscript {
   meetingId: string;          // Foreign key to meetings store
   text: string;               // Transcript text
   timestamp: string;          // ISO 8601 timestamp
-  confidence: number;         // Whisper confidence score
+  confidence?: number;         // Whisper confidence score
   sequenceId: number;         // Sequence number for ordering
   storedAt: number;           // Unix timestamp when saved
   audio_start_time?: number;  // Recording-relative start time in seconds
@@ -32,7 +33,7 @@ export interface StoredTranscript {
 class IndexedDBService {
   private db: IDBDatabase | null = null;
   private readonly DB_NAME = 'MeetilyRecoveryDB';
-  private readonly DB_VERSION = 1;
+  private readonly DB_VERSION = 2;
   private initPromise: Promise<void> | null = null;
 
   /**
@@ -49,22 +50,40 @@ class IndexedDBService {
       return Promise.resolve();
     }
 
-    this.initPromise = new Promise((resolve, reject) => {
+    const opening = new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const fail = (error: unknown) => {
+        if (!settled) { settled = true; reject(error); }
+      };
       try {
         const request = indexedDB.open(this.DB_NAME, this.DB_VERSION);
 
         request.onerror = () => {
           console.error('Failed to open IndexedDB:', request.error);
-          reject(request.error);
+          fail(request.error);
         };
 
+        request.onblocked = () => fail(new Error('Recovery storage upgrade is blocked by another window. Close it and retry.'));
         request.onsuccess = () => {
-          this.db = request.result;
+          const db = request.result;
+          // A blocked request can succeed after its caller has already retried.
+          if (settled) { db.close(); return; }
+          settled = true;
+          this.db = db;
+          const release = () => {
+            if (this.db === db) { this.db = null; this.initPromise = null; }
+          };
+          db.onversionchange = () => { db.close(); release(); };
+          db.onclose = release;
           resolve();
         };
 
         request.onupgradeneeded = (event) => {
           const db = (event.target as IDBOpenDBRequest).result;
+
+          if (!db.objectStoreNames.contains('discardedSessions')) {
+            db.createObjectStore('discardedSessions', { keyPath: 'sessionKey' });
+          }
 
           // Create meetings store
           if (!db.objectStoreNames.contains('meetings')) {
@@ -85,11 +104,56 @@ class IndexedDBService {
         };
       } catch (error) {
         console.error('Exception during IndexedDB initialization:', error);
-        reject(error);
+        fail(error);
       }
     });
 
-    return this.initPromise;
+    // Catch runs after assignment even when indexedDB.open throws synchronously.
+    const pending = opening.catch(error => {
+      if (this.initPromise === pending) this.initPromise = null;
+      throw error;
+    });
+    this.initPromise = pending;
+    return pending;
+  }
+
+  /** Commit is the cleanup proof. A request success can still be aborted. */
+  private committed(transaction: IDBTransaction): Promise<void> {
+    return new Promise((resolve, reject) => {
+      transaction.oncomplete = () => resolve();
+      transaction.onerror = () => reject(transaction.error ?? new Error('IndexedDB transaction failed'));
+      transaction.onabort = () => reject(transaction.error ?? new Error('IndexedDB transaction aborted'));
+    });
+  }
+
+  /** Fence and delete this native session in one transaction. The retained key
+   * also stops delayed metadata/transcript writes after remount. */
+  async discardSession(sessionKey: string): Promise<void> {
+    if (!sessionKey) throw new Error('Missing cleanup session');
+    await this.init();
+    const transaction = this.db!.transaction(['meetings', 'transcripts', 'discardedSessions'], 'readwrite');
+    const committed = this.committed(transaction);
+    transaction.objectStore('discardedSessions').put({ sessionKey });
+    const meetings = transaction.objectStore('meetings');
+    const transcripts = transaction.objectStore('transcripts');
+    // Covers transcripts whose metadata was lost before cleanup as well.
+    const removeTranscripts = (meetingId: string) => {
+      const request = transcripts.index('meetingId').openCursor(IDBKeyRange.only(meetingId));
+      request.onsuccess = () => { const cursor = request.result; if (cursor) { cursor.delete(); cursor.continue(); } };
+    };
+    removeTranscripts(sessionKey);
+    const request = meetings.openCursor();
+    request.onsuccess = () => {
+      const cursor = request.result;
+      if (!cursor) return;
+      const meeting = cursor.value as MeetingMetadata;
+      if (meeting.sessionKey === sessionKey || meeting.meetingId === sessionKey) {
+        removeTranscripts(meeting.meetingId);
+        cursor.delete();
+      }
+      cursor.continue();
+    };
+    await committed;
   }
 
   // Meeting operations
@@ -99,20 +163,13 @@ class IndexedDBService {
    */
   async saveMeetingMetadata(metadata: MeetingMetadata): Promise<void> {
     try {
-      if (!this.db) await this.init();
-
-      const transaction = this.db!.transaction(['meetings'], 'readwrite');
-      const store = transaction.objectStore('meetings');
-
-      await new Promise<void>((resolve, reject) => {
-        const request = store.put(metadata);
-        request.onsuccess = () => resolve();
-        request.onerror = () => reject(request.error);
-      });
-    } catch (error) {
-      console.warn('Failed to save meeting metadata to IndexedDB:', error);
-      // Fail silently - don't interrupt recording
-    }
+      await this.init();
+      const transaction = this.db!.transaction(['meetings', 'discardedSessions'], 'readwrite');
+      const committed = this.committed(transaction);
+      const request = transaction.objectStore('discardedSessions').get(metadata.sessionKey ?? metadata.meetingId);
+      request.onsuccess = () => { if (!request.result) transaction.objectStore('meetings').put(metadata); };
+      await committed;
+    } catch (error) { console.warn('Failed to save meeting metadata to IndexedDB:', error); }
   }
 
   /**
@@ -204,6 +261,7 @@ class IndexedDBService {
       if (!this.db) await this.init();
 
       const transaction = this.db!.transaction(['meetings', 'transcripts'], 'readwrite');
+      const committed = this.committed(transaction);
       const meetingsStore = transaction.objectStore('meetings');
       const transcriptsStore = transaction.objectStore('transcripts');
 
@@ -216,6 +274,7 @@ class IndexedDBService {
         request.onsuccess = () => resolve();
         request.onerror = () => reject(request.error);
       });
+      await committed;
     } catch (error) {
       console.error('Failed to delete meeting from IndexedDB:', error);
       throw error;
@@ -229,45 +288,23 @@ class IndexedDBService {
    */
   async saveTranscript(meetingId: string, transcript: any): Promise<void> {
     try {
-      if (!this.db) await this.init();
-
-      const storedTranscript: StoredTranscript = {
-        ...transcript,
-        meetingId,
-        storedAt: Date.now()
+      await this.init();
+      const transaction = this.db!.transaction(['transcripts', 'meetings', 'discardedSessions'], 'readwrite');
+      const committed = this.committed(transaction);
+      const meetings = transaction.objectStore('meetings');
+      const get = meetings.get(meetingId);
+      get.onsuccess = () => {
+        const meeting = get.result as MeetingMetadata | undefined;
+        if (!meeting) return;
+        const fence = transaction.objectStore('discardedSessions').get(meeting.sessionKey ?? meetingId);
+        fence.onsuccess = () => {
+          if (fence.result) return;
+          transaction.objectStore('transcripts').add({ ...transcript, meetingId, storedAt: Date.now() });
+          meetings.put({ ...meeting, lastUpdated: Date.now(), transcriptCount: meeting.transcriptCount + 1 });
+        };
       };
-
-      const transaction = this.db!.transaction(['transcripts', 'meetings'], 'readwrite');
-      const transcriptsStore = transaction.objectStore('transcripts');
-      const meetingsStore = transaction.objectStore('meetings');
-
-      // Save transcript
-      await new Promise<void>((resolve, reject) => {
-        const request = transcriptsStore.add(storedTranscript);
-        request.onsuccess = () => resolve();
-        request.onerror = () => reject(request.error);
-      });
-
-      // Update meeting metadata
-      const meeting = await new Promise<MeetingMetadata | null>((resolve, reject) => {
-        const request = meetingsStore.get(meetingId);
-        request.onsuccess = () => resolve(request.result || null);
-        request.onerror = () => reject(request.error);
-      });
-
-      if (meeting) {
-        meeting.lastUpdated = Date.now();
-        meeting.transcriptCount += 1;
-        await new Promise<void>((resolve, reject) => {
-          const request = meetingsStore.put(meeting);
-          request.onsuccess = () => resolve();
-          request.onerror = () => reject(request.error);
-        });
-      }
-    } catch (error) {
-      console.warn('Failed to save transcript to IndexedDB:', error);
-      // Fail silently - don't interrupt recording
-    }
+      await committed;
+    } catch (error) { console.warn('Failed to save transcript to IndexedDB:', error); }
   }
 
   /**

@@ -40,11 +40,16 @@ pub fn default_input_device() -> Result<AudioDevice> {
         }
     }
 
+    #[cfg(windows)]
+    { return super::platform::windows::resolve_input(None); }
+    #[cfg(not(windows))]
     let host = cpal::default_host();
+    #[cfg(not(windows))]
     let device = host
         .default_input_device()
         .ok_or_else(|| anyhow!("No default input device found"))?;
-    Ok(AudioDevice::new(device.name()?, DeviceType::Input))
+    #[cfg(not(windows))]
+    { Ok(AudioDevice::new(device.name()?, DeviceType::Input)) }
 }
 
 /// The server's default source is only a usable microphone if capture can

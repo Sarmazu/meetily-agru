@@ -2,12 +2,12 @@
     <h1>
         <img src="docs/Meetily-6.png" style="border-radius: 10px;" />
         <br>
-        Privacy-First AI Meeting Assistant
+        Meetily-agru — Privacy-First AI Meeting Assistant
     </h1>
     <a href="https://trendshift.io/repositories/21958" target="_blank"><img src="https://trendshift.io/api/badge/repositories/21958" alt="Zackriya-Solutions%2Fmeetily | Trendshift" style="width: 250px; height: 55px;" width="250" height="55"/></a>
     <br>
     <br>
-    <a href="https://github.com/Zackriya-Solutions/meetily/releases/"><img src="https://img.shields.io/badge/Pre_Release-Link-brightgreen" alt="Pre-Release"></a>
+    <a href="https://github.com/Sarmazu/meetily-agru/releases"><img src="https://img.shields.io/badge/Releases-Meetily--agru-brightgreen" alt="Meetily-agru Releases"></a>
     <a href="https://github.com/Zackriya-Solutions/meetily/releases"><img alt="GitHub Repo stars" src="https://img.shields.io/github/stars/Zackriya-Solutions/meetily?style=flat">
 </a>
  <a href="https://github.com/Zackriya-Solutions/meetily/releases"> <img alt="GitHub Downloads (all assets, all releases)" src="https://img.shields.io/github/downloads/Zackriya-Solutions/meetily/total?style=plastic"> </a>
@@ -42,6 +42,33 @@ A privacy-first AI meeting assistant that captures, transcribes, and summarizes 
 
 </div>
 
+## About Meetily-agru
+
+This fork builds on [Meetily v0.5.0](https://github.com/Zackriya-Solutions/meetily/releases/tag/v0.5.0).
+Its Windows changes add four CPU-only GigaAM models for live transcription, audio
+import and retranscription, plus meeting recording controls with Zoom detection,
+system notifications and global shortcuts. Download the models from the app's
+transcription settings. The [GigaAM v3 ONNX model card](https://huggingface.co/istupakov/gigaam-v3-onnx)
+identifies the models as MIT-licensed. The three-signal automatic save scenario
+still requires Windows acceptance.
+
+Download Meetily-agru installers and checksums from [Meetily-agru Releases](https://github.com/Sarmazu/meetily-agru/releases).
+Meetily-agru 0.5.1 and later check this repository for signed updates. If you use
+an older release, install the new version manually. Back up your data before
+changing installer formats or switching from upstream Meetily because the
+installations share the same application identifier and data location.
+
+### Changes in 0.5.2
+
+- The app and installers display the Meetily-agru name. The application
+  identifier remains `com.meetily.ai`, so existing meeting data stays accessible.
+- The Windows MSI registers the Start menu shortcut for notification activation.
+  **Open meeting** opens the saved meeting from a Windows notification.
+- Windows acceptance verified the MSI install, notification banner and opening
+  a synthetic meeting in a standard Windows session.
+- The four CPU-only GigaAM models and Zoom Desktop recording offers are available
+  as part of the fork. These features were introduced before this release.
+
 ---
 
 > **Meetily PRO Upgrade Offer** - Meetily PRO is available for users who need speaker identification, API, MCP and other integrations, advanced exports, custom summary workflows, and team-ready features. Use coupon code **LAUNCH20** for **20% off** until the next Meetily Community Edition release. Pro adds speaker identification (who said what), custom summary templates, PDF/DOCX export, and MCP, CLI and webhook integrations. [Explore Meetily PRO →](https://meetily.ai/pro/)
@@ -52,7 +79,7 @@ A privacy-first AI meeting assistant that captures, transcribes, and summarizes 
 <summary>Table of Contents</summary>
 
 - [Introduction](#introduction)
-- [Why Meetily?](#why-meetily)
+- [Why Meetily-agru?](#why-meetily-agru)
 - [Features](#features)
 - [Installation](#installation)
 - [Key Features in Action](#key-features-in-action)
@@ -66,9 +93,9 @@ A privacy-first AI meeting assistant that captures, transcribes, and summarizes 
 
 ## Introduction
 
-Meetily is a privacy-first AI meeting assistant that runs entirely on your local machine. It captures your meetings, transcribes them in real-time, and generates summaries with a local model by default. Audio and transcription never leave your device. If you choose a cloud AI provider for summaries, only the transcript text is sent to it. This makes it the perfect solution for professionals and enterprises who need to maintain complete control over their sensitive information.
+Meetily-agru is a privacy-first AI meeting assistant that runs entirely on your local machine. It captures your meetings, transcribes them in real-time, and generates summaries with a local model by default. Audio and transcription never leave your device. If you choose a cloud AI provider for summaries, only the transcript text is sent to it. This makes it the perfect solution for professionals and enterprises who need to maintain complete control over their sensitive information.
 
-## Why Meetily?
+## Why Meetily-agru?
 
 While there are many meeting transcription tools available, this solution stands out by offering:
 
@@ -91,7 +118,7 @@ Meeting AI tools create significant privacy and compliance risks across all sect
 
 Whether you're a defense consultant, enterprise executive, legal professional, or healthcare provider, your sensitive discussions shouldn't live on servers you don't control. Cloud meeting tools promise convenience but deliver privacy nightmares with unclear data storage practices and potential unauthorized access.
 
-**Meetily solves this:** Complete data sovereignty on your infrastructure, zero vendor lock-in, and full control over your sensitive conversations.
+**Meetily-agru solves this:** Complete data sovereignty on your infrastructure, zero vendor lock-in, and full control over your sensitive conversations.
 
 </details>
 
@@ -101,10 +128,17 @@ Whether you're a defense consultant, enterprise executive, legal professional, o
 - **Real-time Transcription:** Get a live transcript of your meeting as it happens.
 - **AI-Powered Summaries:** Generate summaries of your meetings using powerful language models.
 - **Multi-Platform:** Native apps for Windows and macOS (Apple Silicon). On Linux, build from source.
-- **Open Source:** Meetily is open source and free to use.
+- **Open Source:** Meetily-agru is open source and free to use.
 - **Flexible AI Provider Support:** Choose from Ollama (local), Claude, Groq, OpenRouter, or use your own OpenAI-compatible endpoint.
 
 ## Installation
+
+Download the MSI or NSIS installer for Windows, the DMG for Apple Silicon, or the
+DEB or AppImage for Linux from [Meetily-agru Releases](https://github.com/Sarmazu/meetily-agru/releases).
+Use the published `SHA256SUMS.txt` to verify your download.
+
+<details>
+<summary>Upstream Meetily v0.5.0 installation reference</summary>
 
 ### Windows and macOS
 
@@ -148,6 +182,8 @@ Run it with `--help` to see all options.
 </details>
 
 To build from source, see [Building on Linux](docs/building_in_linux.md) or [General Build Instructions](docs/BUILDING.md).
+
+</details>
 
 ## Key Features in Action
 
@@ -217,13 +253,13 @@ CUDA is available through an appropriately configured NVIDIA source build; the s
 
 ## System Architecture
 
-Meetily is a single, self-contained application built with [Tauri](https://tauri.app/). It uses a Rust-based backend to handle all the core logic, and a Next.js frontend for the user interface.
+Meetily-agru is a single, self-contained application built with [Tauri](https://tauri.app/). It uses a Rust-based backend to handle all the core logic, and a Next.js frontend for the user interface.
 
 For more details, see the [Architecture documentation](docs/architecture.md).
 
 ## For Developers
 
-If you want to contribute to Meetily or build it from source, you'll need to have Rust and Node.js installed. For detailed build instructions, please see the [Building from Source guide](docs/BUILDING.md).
+If you want to contribute to Meetily-agru or build it from source, you'll need to have Rust and Node.js installed. For detailed build instructions, please see the [Building from Source guide](docs/BUILDING.md).
 
 ## Meetily Pro
 
@@ -267,7 +303,7 @@ For organizations needing 100+ users or managed compliance solutions, explore [h
 
 ## Contributing
 
-We welcome contributions to Meetily! Before starting, search existing issues and PRs and read [CONTRIBUTING.md](CONTRIBUTING.md). Coding agents should also follow [AGENTS.md](AGENTS.md). Use the [issue forms](https://github.com/Zackriya-Solutions/meetily/issues/new/choose) for actionable bug reports, feature requests, and documentation problems; ask usage questions in the [Meetily community chat](https://discord.gg/crRymMQBFH).
+We welcome contributions to Meetily-agru! Before starting, search existing issues and PRs and read [CONTRIBUTING.md](CONTRIBUTING.md). Coding agents should also follow [AGENTS.md](AGENTS.md). Use the [issue forms](https://github.com/Zackriya-Solutions/meetily/issues/new/choose) for actionable bug reports, feature requests, and documentation problems; ask usage questions in the [Meetily community chat](https://discord.gg/crRymMQBFH).
 
 Thanks for all the contributions. Our community is what makes this project possible.
 

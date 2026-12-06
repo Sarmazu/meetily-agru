@@ -11,7 +11,7 @@ import { listen } from '@tauri-apps/api/event';
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import Analytics from '@/lib/analytics';
-import { useRecordingState } from '@/contexts/RecordingStateContext';
+import { RecordingStatus, useRecordingState } from '@/contexts/RecordingStateContext';
 import type { TranscriptionErrorPayload } from '@/services/transcriptService';
 
 interface RecordingControlsProps {
@@ -63,6 +63,8 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
   const [isValidatingModel, setIsValidatingModel] = useState(false);
   const [speechDetected, setSpeechDetected] = useState(false);
   const [deviceError, setDeviceError] = useState<{ title: string, message: string } | null>(null);
+  const [stopFailure, setStopFailure] = useState<{ message: string; pending: boolean } | null>(null);
+  const recordingGeneration = useRef(0);
 
   const currentTime = 0;
   const duration = 0;
@@ -145,6 +147,7 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
   }, [onRecordingStart, isStarting, isValidatingModel, selectedDevices, meetingName, isRecording]);
 
   const stopRecordingAction = useCallback(async () => {
+    const generation = recordingGeneration.current;
     console.log('Executing stop recording...');
     try {
       setIsProcessing(true);
@@ -158,9 +161,11 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
           save_path: savePath
         }
       });
-      if (result !== 'stopped') return;
+      if (result !== 'stopped' || generation !== recordingGeneration.current) return;
+      recordingGeneration.current += 1;
       onStopInitiated?.();
       console.log('stop_recording command completed successfully:', result);
+      setStopFailure(null);
       setRecordingPath(savePath);
       // setShowPlayback(true);
       setIsProcessing(false);
@@ -168,6 +173,7 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
       Analytics.trackTranscriptionSuccess();
       onRecordingStop(true);
     } catch (error) {
+      setIsProcessing(false);
       console.error('Failed to stop recording:', error);
       if (error instanceof Error) {
         console.error('Error details:', {
@@ -185,13 +191,18 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
           return;
         }
       }
-      setIsProcessing(false);
-      onRecordingStop(false);
+      const message = error instanceof Error ? error.message : String(error);
+      let pending = true; // Never assume completion when the native state is unavailable.
+      try { pending = await invoke<boolean>('is_recording'); } catch { /* keep pending */ }
+      if (generation !== recordingGeneration.current) return;
+      setStopFailure({ message, pending });
+      recordingState.setStatus(RecordingStatus.ERROR, message);
+      onTranscriptionError?.(message);
     } finally {
       setIsProcessing(false);
       setIsStopping(false);
     }
-  }, [onRecordingStop, onStopInitiated]);
+  }, [onRecordingStop, onStopInitiated, onTranscriptionError, recordingState.setStatus]);
 
   const handleStopRecording = useCallback(async () => {
     console.log('handleStopRecording called - isRecording:', isRecording, 'isStarting:', isStarting, 'isStopping:', isStopping, 'isStartingRecording:', isStartingRecording);
@@ -246,7 +257,7 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
 
   useEffect(() => {
     return () => {
-      // Cleanup on unmount if needed
+      recordingGeneration.current += 1;
     };
   }, []);
 
@@ -256,6 +267,10 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
 
     const setupListeners = async () => {
       try {
+        const recordingStartedUnsubscribe = await listen('recording-started', () => {
+          recordingGeneration.current += 1;
+          setStopFailure(null);
+        });
         // Transcript error listener - handles both regular and actionable errors
         const transcriptErrorUnsubscribe = await listen('transcript-error', (event) => {
           console.log('transcript-error event received:', event);
@@ -279,7 +294,7 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
         });
 
         // Transcription error listener - handles structured error objects with actionable flag
-        const transcriptionErrorUnsubscribe = await listen<TranscriptionErrorPayload>('transcription-error', (event) => {
+        const transcriptionErrorUnsubscribe = await listen<TranscriptionErrorPayload>('transcription-error', async (event) => {
           console.log('transcription-error event received:', event);
           console.error('Transcription error received:', event.payload);
 
@@ -295,7 +310,14 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
           });
           setIsProcessing(false);
 
-          if (event.payload.phase === 'active') {
+          if (event.payload.provider === 'gigaam' || event.payload.phase === 'shutdown') {
+            const generation = recordingGeneration.current;
+            let pending = true;
+            try { pending = await invoke<boolean>('is_recording'); } catch { /* preserve recovery */ }
+            if (generation !== recordingGeneration.current) return;
+            setStopFailure({ message: errorMessage, pending });
+            recordingState.setStatus(RecordingStatus.ERROR, errorMessage);
+          } else if (event.payload.phase === 'active') {
             console.log('Calling onRecordingStop(false) due to active transcription error');
             onRecordingStop(false);
           }
@@ -314,6 +336,7 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
         });
 
         unsubscribes = [
+          recordingStartedUnsubscribe,
           transcriptErrorUnsubscribe,
           transcriptionErrorUnsubscribe,
           speechDetectedUnsubscribe
@@ -334,10 +357,17 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
         }
       });
     };
-  }, [onRecordingStop, onTranscriptionError]);
+  }, [onRecordingStop, onTranscriptionError, recordingState.setStatus]);
 
   return (
     <TooltipProvider>
+      {recordingState.endPrompt && (
+        <div role="status" className="flex items-center gap-2 text-sm">
+          <span>Похоже, встреча заканчивается</span>
+          <button onClick={() => void invoke('autorecord_end_action_v1', { nonce: recordingState.endPrompt?.continue_nonce }).catch(console.error)}>Продолжить запись</button>
+          <button onClick={() => void invoke('autorecord_end_action_v1', { nonce: recordingState.endPrompt?.stop_nonce }).catch(console.error)}>Завершить и сохранить</button>
+        </div>
+      )}
       <div className="flex flex-col space-y-2">
         <div className="flex items-center space-x-2 bg-white rounded-full shadow-lg px-4 py-2">
           {(isProcessing || isGloballyStopping) && !isParentProcessing ? (
@@ -393,7 +423,7 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
                             Analytics.trackButtonClick('start_recording', 'recording_controls');
                             handleStartRecording();
                           }}
-                          disabled={isStarting || isProcessing || isRecordingDisabled || isValidatingModel || isStartingRecording}
+                          disabled={isStarting || isProcessing || isRecordingDisabled || isValidatingModel || isStartingRecording || recordingState.status === 'cleanup_pending'}
                           className={`w-12 h-12 flex items-center justify-center ${isStarting || isProcessing || isValidatingModel || isStartingRecording ? 'bg-gray-400' : 'bg-red-500 hover:bg-red-600'
                             } rounded-full text-white transition-colors relative`}
                         >
@@ -449,6 +479,7 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
                               Analytics.trackButtonClick('stop_recording', 'recording_controls');
                               handleStopRecording();
                             }}
+                            aria-label="Stop recording"
                             disabled={isStopping || isPausing || isResuming || isStartingRecording}
                             className={`w-10 h-10 flex items-center justify-center ${isStopping || isPausing || isResuming || isStartingRecording ? 'bg-gray-400' : 'bg-red-500 hover:bg-red-600'
                               } rounded-full text-white transition-colors relative`}
@@ -492,6 +523,19 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
           <div className="text-xs text-gray-600 text-center mt-2">
             Validating speech recognition...
           </div>
+        )}
+
+        {stopFailure && (
+          <Alert variant="destructive" className="mt-4" role="alert">
+            <AlertTitle>Recording needs attention</AlertTitle>
+            <AlertDescription>{stopFailure.message}</AlertDescription>
+            {stopFailure.pending && (
+              <button type="button" disabled={isStopping} onClick={() => {
+                setIsStopping(true);
+                void stopRecordingAction();
+              }}>Finish saving</button>
+            )}
+          </Alert>
         )}
 
         {/* Device error alert */}

@@ -111,78 +111,20 @@ pub fn get_windows_device(audio_device: &AudioDevice) -> Result<(cpal::Device, c
 
     match audio_device.device_type {
         DeviceType::Input => {
+            // A prepared pin may never silently follow a new default device.
+            let resolved = if audio_device.endpoint_id.is_some() { audio_device.clone() }
+                else {
+                    let resolved = resolve_input(Some(&audio_device.name))?;
+                    if resolved.identity_ambiguous { return Err(anyhow!("Microphone name is ambiguous")); }
+                    resolved
+                };
+            let id = resolved.endpoint_id.ok_or_else(|| anyhow!("Microphone endpoint identity unavailable"))?;
             for device in wasapi_host.input_devices()? {
-                if let Ok(name) = device.name() {
-                    info!("Checking input device: {}", name);
-                    // Check if the device name contains our base name
-                    if name == base_name || name.contains(base_name) {
-                        // info!("Found matching input device: {}", name);
-
-                        // Try to get default input config with better error logging
-                        match device.default_input_config() {
-                            Ok(default_config) => {
-                                // info!("Using default input config: {:?}", default_config);
-                                return Ok((device, default_config));
-                            },
-                            Err(e) => {
-                                warn!("Failed to get default input config: {}. Trying supported configs...", e);
-
-                                // Try to find a supported configuration
-                                if let Ok(supported_configs) = device.supported_input_configs() {
-                                    let configs: Vec<_> = supported_configs.collect();
-                                    if configs.is_empty() {
-                                        warn!("No supported input configurations found for device: {}", name);
-                                    } else {
-                                        // info!("Found {} supported input configurations", configs.len());
-
-                                        // First try to find F32 format with 2 channels (stereo)
-                                        for config in &configs {
-                                            if config.sample_format() == cpal::SampleFormat::F32 && config.channels() == 2 {
-                                                let config = config.with_max_sample_rate();
-                                                // info!("Using stereo F32 input config: {:?}", config);
-                                                return Ok((device, config));
-                                            }
-                                        }
-
-                                        // Then try any F32 format
-                                        for config in &configs {
-                                            if config.sample_format() == cpal::SampleFormat::F32 {
-                                                let config = config.with_max_sample_rate();
-                                                // info!("Using F32 input config: {:?}", config);
-                                                return Ok((device, config));
-                                            }
-                                        }
-
-                                        // Finally, use the first available config
-                                        let config = configs[0].with_max_sample_rate();
-                                        info!("Using fallback input config: {:?}", config);
-                                        return Ok((device, config));
-                                    }
-                                } else {
-                                    warn!("Could not enumerate supported configurations for device: {}", name);
-                                }
-
-                                return Err(anyhow!("No compatible input configuration found for device: {}", name));
-                            }
-                        }
-                    }
+                if endpoint_id(&device).as_deref() == Some(id.as_str()) {
+                    return input_config(device);
                 }
             }
-
-            // If we didn't find a matching device, try the default input device as fallback
-            info!("No matching input device found, trying default input device");
-            if let Some(default_device) = wasapi_host.default_input_device() {
-                if let Ok(_name) = default_device.name() {
-                    // info!("Using default input device: {}", _name);
-                    if let Ok(config) = default_device.default_input_config() {
-                        return Ok((default_device, config));
-                    } else if let Ok(supported_configs) = default_device.supported_input_configs() {
-                        if let Some(config) = supported_configs.into_iter().next() {
-                            return Ok((default_device, config.with_max_sample_rate()));
-                        }
-                    }
-                }
-            }
+            return Err(anyhow!("Pinned microphone endpoint is unavailable"));
         }
         DeviceType::Output => {
             for device in wasapi_host.output_devices()? {
@@ -254,4 +196,38 @@ pub fn get_windows_device(audio_device: &AudioDevice) -> Result<(cpal::Device, c
     }
 
     Err(anyhow!("Device not found or no compatible configuration available: {}", audio_device.name))
+}
+/// Read identity through CPAL's small, read-only WASAPI bridge.
+pub fn endpoint_id(device: &cpal::Device) -> Option<String> {
+    match device.as_inner() {
+        cpal::platform::DeviceInner::Wasapi(device) => device.endpoint_id().ok().filter(|id| !id.is_empty()),
+        #[allow(unreachable_patterns)]
+        _ => None,
+    }
+}
+
+fn input_config(device: cpal::Device) -> Result<(cpal::Device, cpal::SupportedStreamConfig)> {
+    if let Ok(config) = device.default_input_config() { return Ok((device, config)); }
+    let configs: Vec<_> = device.supported_input_configs()?.collect();
+    let selected = configs.iter().find(|c| c.sample_format() == cpal::SampleFormat::F32 && c.channels() == 2)
+        .or_else(|| configs.iter().find(|c| c.sample_format() == cpal::SampleFormat::F32))
+        .or_else(|| configs.first()).ok_or_else(|| anyhow!("No compatible microphone configuration"))?;
+    Ok((device, selected.clone().with_max_sample_rate()))
+}
+
+/// Shared capture/idle observer resolver. Exact unique name only; a legacy
+/// ambiguous name may fall back for capture, but never authorizes a gesture.
+pub fn resolve_input(requested: Option<&str>) -> Result<AudioDevice> {
+    let host = cpal::host_from_id(cpal::HostId::Wasapi)?;
+    let name = requested.map(|name| name.trim_end_matches(" (input)"));
+    let devices: Vec<_> = host.input_devices()?.collect();
+    let names: Vec<_> = devices.iter().map(|device| device.name().ok()).collect();
+    let selected = name.map(|name| super::super::configuration::unique_device_name_index(&names, name)).unwrap_or(Ok(None));
+    let ambiguous = selected.is_err();
+    let device = if let Ok(Some(index)) = selected { devices.into_iter().nth(index).unwrap() }
+        else { host.default_input_device().ok_or_else(|| anyhow!("No default microphone"))? };
+    let mut result = AudioDevice::new(device.name()?, DeviceType::Input);
+    result.endpoint_id = endpoint_id(&device);
+    result.identity_ambiguous = ambiguous;
+    Ok(result)
 }

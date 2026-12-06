@@ -1,3 +1,4 @@
+import { APP_VERSION } from '@/lib/app-version';
 import React, { useContext, useState, useEffect } from 'react';
 import { Switch } from '@/components/ui/switch';
 import { Button } from '@/components/ui/button';
@@ -94,7 +95,7 @@ export default function AnalyticsConsentSwitch() {
 
         // Identify user with enhanced properties immediately after init
         await Analytics.identify(userId, {
-          app_version: '0.5.0',
+          app_version: APP_VERSION,
           platform: 'tauri',
           first_seen: new Date().toISOString(),
           os: navigator.platform,

@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from "react";
 import { invoke } from '@tauri-apps/api/core';
 import { getVersion } from '@tauri-apps/api/app';
+import { APP_VERSION } from '@/lib/app-version';
 import Image from 'next/image';
 import AnalyticsConsentSwitch from "./AnalyticsConsentSwitch";
 import { UpdateDialog } from "./UpdateDialog";
@@ -11,7 +12,7 @@ import { toast } from 'sonner';
 
 
 export function About() {
-    const [currentVersion, setCurrentVersion] = useState<string>('0.5.0');
+    const [currentVersion, setCurrentVersion] = useState(APP_VERSION);
     const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
     const [isChecking, setIsChecking] = useState(false);
     const [showUpdateDialog, setShowUpdateDialog] = useState(false);
@@ -60,7 +61,7 @@ export function About() {
                         className="mx-auto"
                     />
                 </div>
-                {/* <h1 className="text-xl font-bold text-gray-900">Meetily</h1> */}
+                <h1 className="text-xl font-bold text-gray-900">Meetily-agru</h1>
                 <span className="text-sm text-gray-500"> v{currentVersion}</span>
                 <p className="text-medium text-gray-600 mt-1">
                     Real-time notes and summaries that never leave your machine.
@@ -84,6 +85,17 @@ export function About() {
                                 Check for Updates
                             </>
                         )}
+                    </Button>
+                    <Button
+                        onClick={() => {
+                            void invoke('open_external_url', {
+                                url: 'https://github.com/Sarmazu/meetily-agru/releases',
+                            }).catch(console.error);
+                        }}
+                        variant="link"
+                        size="sm"
+                    >
+                        Releases on GitHub
                     </Button>
                     {updateInfo?.available && (
                         <div className="mt-2 text-xs text-blue-600">

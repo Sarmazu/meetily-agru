@@ -1,3 +1,4 @@
+import { invoke } from '@tauri-apps/api/core';
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import { listen } from '@tauri-apps/api/event';
@@ -5,6 +6,7 @@ import { toast } from 'sonner';
 import { useTranscripts } from '@/contexts/TranscriptContext';
 import { useSidebar } from '@/components/Sidebar/SidebarProvider';
 import { useRecordingState, RecordingStatus } from '@/contexts/RecordingStateContext';
+import { recordingService, type SaveOperation } from '@/services/recordingService';
 import { storageService } from '@/services/storageService';
 import { transcriptService } from '@/services/transcriptService';
 import Analytics from '@/lib/analytics';
@@ -13,10 +15,13 @@ import {
   detectAndCacheSummaryLanguage,
 } from '@/lib/summary-language-preferences';
 
+// Shared operation work only: native lifecycle remains the recording owner.
+const saveOperationsInFlight = new Map<string, Promise<void>>();
+
 type SummaryStatus = 'idle' | 'processing' | 'summarizing' | 'regenerating' | 'completed' | 'error';
 
 interface UseRecordingStopReturn {
-  handleRecordingStop: (callApi: boolean) => Promise<void>;
+  handleRecordingStop: (callApi: boolean, operation?: SaveOperation) => Promise<void>;
   isStopping: boolean;
   isProcessingTranscript: boolean;
   isSavingTranscript: boolean;
@@ -118,7 +123,51 @@ export function useRecordingStop(
   }, [router]);
 
   // Main recording stop handler
-  const handleRecordingStop = useCallback(async (isCallApi: boolean) => {
+  const processRecordingStop = useCallback(async (isCallApi: boolean, operation?: SaveOperation) => {
+    // An error callback never confirms a completed recording or clears recovery data.
+    if (!isCallApi) {
+      setStatus(RecordingStatus.ERROR, 'Recording did not finish. Your audio and available transcripts remain available for recovery.');
+      return;
+    }
+    // Discard owns the terminal intent before its durable insert and deletion.
+    // A queued legacy Stop callback may never turn it into post-processing.
+    try {
+      const authoritative = await recordingService.snapshot();
+      if (authoritative.terminal_intent?.kind === 'discard' || authoritative.pending_ack?.kind === 'cleanup' ||
+          authoritative.last_outcome?.outcome === 'discarded' && !authoritative.session) return;
+      if (operation && (await recordingService.discardedSessions()).includes(operation.payload.session.session_id)) return;
+    } catch {
+      setStatus(RecordingStatus.ERROR, 'Could not confirm the recording terminal operation. Retry when storage is available.');
+      return;
+    }
+    // Native pending stop retains its task/saver and must finish before frontend save.
+    try {
+      if (await invoke<boolean>('is_recording')) {
+        if (!operation) setStatus(RecordingStatus.ERROR, 'Recording is still finalizing. Finish saving before starting another recording.');
+        return;
+      }
+    } catch {
+      setStatus(RecordingStatus.ERROR, 'Could not confirm recording completion. Your recovery data is preserved.');
+      return;
+    }
+    // Native identity is authoritative even for legacy UI/tray callbacks.
+    if (!operation) {
+      try {
+        const snapshot = await recordingService.snapshot();
+        if (snapshot.pending_ack?.kind === 'save') {
+          operation = { runtime_id: snapshot.runtime_id, payload: snapshot.pending_ack.payload };
+        } else if (snapshot.version === 1) {
+          if (snapshot.last_outcome?.outcome === 'empty') {
+            setStatus(RecordingStatus.IDLE);
+            toast.info('Recording contained no data. Nothing was saved.');
+          }
+          return;
+        }
+      } catch {
+        setStatus(RecordingStatus.ERROR, 'Could not recover the pending save. Recovery data is preserved.');
+        return;
+      }
+    }
     if (recordingStoppedDataRef.current) {
       await recordingStoppedDataRef.current;
     }
@@ -128,6 +177,19 @@ export function useRecordingStop(
       return;
     }
     stopInProgressRef.current = true;
+
+    // Async post-save work can outlive this session after the native ack.
+    // Reconcile before touching global recording UI or automatic navigation.
+    const ownsCompletion = async () => {
+      if (!operation) return true;
+      try {
+        const snapshot = await recordingService.snapshot();
+        const session = snapshot.session ?? snapshot.last_outcome?.session;
+        return snapshot.runtime_id === operation.runtime_id &&
+          session?.session_id === operation.payload.session.session_id &&
+          session.generation === operation.payload.session.generation;
+      } catch { return false; }
+    };
 
     // Set status to STOPPING immediately
     setStatus(RecordingStatus.STOPPING);
@@ -152,7 +214,7 @@ export function useRecordingStop(
       const MAX_WAIT_TIME = 60000; // 60 seconds maximum wait (increased for longer processing)
       const POLL_INTERVAL = 500; // Check every 500ms
       let elapsedTime = 0;
-      let transcriptionComplete = false;
+      let transcriptionComplete = Boolean(operation?.payload.native_saved);
 
       // Listen for transcription-complete event
       const unlistenComplete = await listen('transcription-complete', () => {
@@ -199,13 +261,13 @@ export function useRecordingStop(
       console.log('🧹 CLEANUP: Cleaning up transcription-complete listener');
       unlistenComplete();
 
-      if (!transcriptionComplete && elapsedTime >= MAX_WAIT_TIME) {
-        console.warn('⏰ Transcription wait timeout reached after', elapsedTime, 'ms');
+      if (!transcriptionComplete) {
+        throw new Error('Transcription completion could not be confirmed. Recovery data is preserved.');
       } else {
         console.log('✅ Transcription completed after', elapsedTime, 'ms');
         // Wait longer for any late transcript segments (increased from 1s to 4s)
         console.log('⏳ Waiting for late transcript segments...');
-        await new Promise(resolve => setTimeout(resolve, 4000));
+        if (!operation) await new Promise(resolve => setTimeout(resolve, 4000));
       }
 
       // Final buffer flush: process ALL remaining transcripts regardless of timing
@@ -228,7 +290,7 @@ export function useRecordingStop(
 
       // Wait a bit more to ensure all transcript state updates have been processed
       console.log('Waiting for transcript state updates to complete...');
-      await new Promise(resolve => setTimeout(resolve, 500));
+      if (!operation) await new Promise(resolve => setTimeout(resolve, 500));
 
       // Save to SQLite
       // NOTE: enabled to save COMPLETE transcripts after frontend receives all updates
@@ -238,25 +300,24 @@ export function useRecordingStop(
         setStatus(RecordingStatus.SAVING, 'Saving meeting to database...');
 
         // Get fresh transcript state (ALL transcripts including late ones)
-        const freshTranscripts = [...transcriptsRef.current];
+        const freshTranscripts = operation ? [...operation.payload.transcripts] : [...transcriptsRef.current];
 
         // Get folder_path and meeting_name from recording-stopped event
-        const folderPath = sessionStorage.getItem('last_recording_folder_path');
-        const savedMeetingName = sessionStorage.getItem('last_recording_meeting_name');
+        const folderPath = operation?.payload.folder_path ?? sessionStorage.getItem('last_recording_folder_path');
+        const savedMeetingName = operation?.payload.meeting_title ?? sessionStorage.getItem('last_recording_meeting_name');
 
         console.log('💾 Saving COMPLETE transcripts to database...', {
           transcript_count: freshTranscripts.length,
           meeting_name: savedMeetingName || meetingTitle,
           folder_path: folderPath,
-          sample_text: freshTranscripts.length > 0 ? freshTranscripts[0].text.substring(0, 50) + '...' : 'none',
-          last_transcript: freshTranscripts.length > 0 ? freshTranscripts[freshTranscripts.length - 1].text.substring(0, 30) + '...' : 'none',
         });
 
         try {
           const responseData = await storageService.saveMeeting(
             savedMeetingName || meetingTitle || 'New Meeting',  // PREFER savedMeetingName (backend source)
             freshTranscripts,
-            folderPath
+            folderPath,
+            operation?.payload.session.session_id
           );
 
           const meetingId = responseData.meeting_id;
@@ -264,6 +325,10 @@ export function useRecordingStop(
             console.error('No meeting_id in response:', responseData);
             throw new Error('No meeting ID received from save operation');
           }
+
+          // A returned arbitrary ID is insufficient: native checks the repository
+          // commit for this exact session before releasing the active reservation.
+          if (operation) await recordingService.acknowledgeSave(operation, meetingId);
 
           let shouldDetectSummaryLanguage = false;
           try {
@@ -294,20 +359,23 @@ export function useRecordingStop(
           console.log('   folder_path:', folderPath);
 
           // Mark meeting as saved in IndexedDB (for recovery system)
-          await markMeetingAsSaved();
+          await markMeetingAsSaved(operation?.payload.session.session_id);
 
           // Clean up session storage
-          sessionStorage.removeItem('last_recording_folder_path');
-          sessionStorage.removeItem('last_recording_meeting_name');
-          // Clean up IndexedDB meeting ID (redundant with markMeetingAsSaved cleanup, but ensures cleanup)
-          sessionStorage.removeItem('indexeddb_current_meeting_id');
+          if (await ownsCompletion()) {
+            sessionStorage.removeItem('last_recording_folder_path');
+            sessionStorage.removeItem('last_recording_meeting_name');
+            if (!operation || sessionStorage.getItem('indexeddb_current_meeting_id') === operation.payload.session.session_id) {
+              sessionStorage.removeItem('indexeddb_current_meeting_id');
+            }
+          }
 
           // Refetch meetings and set current meeting
           await refetchMeetings();
 
           try {
             const meetingData = await storageService.getMeeting(meetingId);
-            if (meetingData) {
+            if (meetingData && await ownsCompletion()) {
               setCurrentMeeting({
                 id: meetingId,
                 title: meetingData.title
@@ -316,11 +384,11 @@ export function useRecordingStop(
             }
           } catch (error) {
             console.warn('Could not fetch meeting details, using ID only:', error);
-            setCurrentMeeting({ id: meetingId, title: savedMeetingName || meetingTitle || 'New Meeting' });
+            if (await ownsCompletion()) setCurrentMeeting({ id: meetingId, title: savedMeetingName || meetingTitle || 'New Meeting' });
           }
 
           // Mark as completed
-          setStatus(RecordingStatus.COMPLETED);
+          if (await ownsCompletion()) setStatus(RecordingStatus.COMPLETED);
 
           // Show success toast with navigation option
           toast.success('Recording saved successfully!', {
@@ -336,7 +404,8 @@ export function useRecordingStop(
           });
 
           // Auto-navigate after a short delay with source parameter
-          setTimeout(() => {
+          setTimeout(async () => {
+            if (!await ownsCompletion()) return;
             router.push(`/meeting-details?id=${meetingId}&source=recording`);
             clearTranscripts()
             Analytics.trackPageView('meeting_details');
@@ -397,7 +466,7 @@ export function useRecordingStop(
 
         } catch (saveError) {
           console.error('Failed to save meeting to database:', saveError);
-          setStatus(RecordingStatus.ERROR, saveError instanceof Error ? saveError.message : 'Unknown error');
+          if (await ownsCompletion()) setStatus(RecordingStatus.ERROR, saveError instanceof Error ? saveError.message : 'Unknown error');
           toast.error('Failed to save meeting', {
             description: saveError instanceof Error ? saveError.message : 'Unknown error'
           });
@@ -408,14 +477,19 @@ export function useRecordingStop(
         setStatus(RecordingStatus.IDLE);
       }
 
-      setIsMeetingActive(false);
-      // isRecording already set to false at function start
-      setIsRecordingDisabled(false);
+      if (await ownsCompletion()) {
+        setIsMeetingActive(false);
+        setIsRecordingDisabled(false);
+      }
     } catch (error) {
+      if (operation) {
+        try { await recordingService.acknowledgeSave(operation, null, true); } catch { /* Preserve original error and recovery. */ }
+      }
       console.error('Error in handleRecordingStop:', error);
-      setStatus(RecordingStatus.ERROR, error instanceof Error ? error.message : 'Unknown error');
-      // isRecording already set to false at function start
-      setIsRecordingDisabled(false);
+      if (await ownsCompletion()) {
+        setStatus(RecordingStatus.ERROR, error instanceof Error ? error.message : 'Unknown error');
+        setIsRecordingDisabled(false);
+      }
     } finally {
       // Always reset the guard flag when done
       stopInProgressRef.current = false;
@@ -436,6 +510,37 @@ export function useRecordingStop(
     setIsMeetingActive,
     router,
   ]);
+
+  const handleRecordingStop = useCallback(async (callApi: boolean, supplied?: SaveOperation) => {
+    if (!callApi) return processRecordingStop(false);
+    let operation = supplied;
+    try {
+      const snapshot = await recordingService.snapshot();
+      const pending = snapshot.pending_ack;
+      if (supplied) {
+        const current = pending?.kind === 'save' ? pending.payload : undefined;
+        if (snapshot.runtime_id !== supplied.runtime_id ||
+          current?.session.session_id !== supplied.payload.session.session_id ||
+          current.session.generation !== supplied.payload.session.generation ||
+          current.operation_id !== supplied.payload.operation_id) return;
+        operation = { runtime_id: snapshot.runtime_id, payload: current };
+      } else if (pending?.kind === 'save') {
+        operation = { runtime_id: snapshot.runtime_id, payload: pending.payload };
+      }
+    } catch {
+      if (supplied) return; // Cannot establish authority for an event from an older session.
+    }
+    if (!operation) return processRecordingStop(true);
+    const key = JSON.stringify([operation.runtime_id, operation.payload.session.session_id,
+      operation.payload.session.generation, operation.payload.operation_id]);
+    const existing = saveOperationsInFlight.get(key);
+    if (existing) return existing;
+    const processing = processRecordingStop(true, operation).finally(() => {
+      if (saveOperationsInFlight.get(key) === processing) saveOperationsInFlight.delete(key);
+    });
+    saveOperationsInFlight.set(key, processing);
+    return processing;
+  }, [processRecordingStop]);
 
   // Expose handleRecordingStop function to window for Rust callbacks
   const handleRecordingStopRef = useRef(handleRecordingStop);
