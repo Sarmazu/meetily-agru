@@ -520,6 +520,8 @@ jobs:
           # Build for the runner's native x64 target to avoid an extra triple directory.
           $targetDirectory = (Join-Path (Split-Path -Qualifier $env:GITHUB_WORKSPACE) '/t').Replace([char]92, [char]47)
           "CARGO_TARGET_DIR=$targetDirectory" >> $env:GITHUB_ENV
+          $targetCachePath = [IO.Path]::GetRelativePath($env:GITHUB_WORKSPACE, $targetDirectory)
+          "target-cache-path=$targetCachePath" >> $env:GITHUB_OUTPUT
           $buildDirectory = "$targetDirectory/$env:PORTABLE_BUILD_PROFILE"
           $configPath = (Join-Path $env:RUNNER_TEMP "tauri.windows-portable.conf.json").Replace('\', '/')
           @{
@@ -536,8 +538,8 @@ jobs:
         if: ${{ !inputs.clean-build }}
         uses: swatinem/rust-cache@v2
         with:
-          workspaces: ". -> ${{ env.CARGO_TARGET_DIR }}"
-          prefix-key: windows-portable-v1
+          workspaces: ". -> ${{ steps.windows-portability.outputs.target-cache-path }}"
+          prefix-key: windows-portable-v2
           key: windows-x64-vulkan-v2
 
       - name: Install Vulkan SDK
