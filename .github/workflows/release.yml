@@ -164,7 +164,16 @@ jobs:
           verify it against SHA256SUMS.txt. The built-in updater uses signed
           releases from this repository.
           EOF
-          if [[ "$VERSION" == "0.5.2" ]]; then
+          if [[ "$VERSION" == "0.5.3" ]]; then
+            cat >> release-notes.md <<'EOF'
+
+          ### Changes in 0.5.3
+
+          - Fixed Windows startup for existing databases whose SQLite migrations
+            were applied with different line endings. Existing meetings and
+            migration history stay in place.
+          EOF
+          elif [[ "$VERSION" == "0.5.2" ]]; then
             cat >> release-notes.md <<'EOF'
 
           ### Changes in 0.5.2
