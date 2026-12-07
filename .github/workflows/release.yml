@@ -105,7 +105,7 @@ jobs:
 
           add_installer() {
             if [[ $# -ne 1 || ! -s "${1:-}" || "$(basename "$1")" != *_"$VERSION"_* ]]; then
-              echo "::error::Expected one nonempty installer for version $VERSION."
+              echo "::error::Expected one nonempty installer for version $VERSION. Found $# candidate(s): $*"
               exit 1
             fi
             cp -- "$1" release-assets/
@@ -113,7 +113,8 @@ jobs:
 
           mkdir release-assets
           add_installer "$macos"/**/*.dmg
-          add_installer "$macos"/**/*.app.tar.gz
+          # Tauri also produces an unversioned archive. Use the release archive.
+          add_installer "$macos"/**/*_"$VERSION"_*.app.tar.gz
           add_installer "$linux"/**/*.deb
           add_installer "$linux"/**/*.AppImage
           add_installer "$windows"/**/*.msi
